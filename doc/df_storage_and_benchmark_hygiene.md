@@ -145,8 +145,9 @@ OPENBLAS_NUM_THREADS=1 PYTHONPATH=/home/prokophapala/git/pyscf \
 
 ## Related
 
+- `doc/tasks/Accelerate_DF_cderi_setup.md` — **SSOT** for DF setup cost after XC screen/rmax fixes; selective OMP bump results (unsatisfactory vs OMP=4); GPU TRSM / amortize / strip-pipeline roadmap
 - `doc/CPU_benchmark.md` — benzene CPU XC; Amdahl cycle tables
 - `doc/acceptance_2026-07-11.md` — large-mol DF prep / Amdahl
 - `doc/opencl_gpu_paths_cookbook.md` — `prepare_df_for_scf` in GPU profiles
 - `pyscf/df/df.py` — `storage`, `describe_cderi`, `build`
-- `pyscf/OpenCL/gpu_profiles.py` — `prepare_df_for_scf`, `assert_df_incore`
+- `pyscf/OpenCL/gpu_profiles.py` — `prepare_df_for_scf`, `with_df_build_threads`, `assert_df_incore`

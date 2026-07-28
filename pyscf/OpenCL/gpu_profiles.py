@@ -2,6 +2,7 @@
 
 Cookbook: doc/opencl_gpu_paths_cookbook.md
 DF storage / benchmark hygiene: doc/df_storage_and_benchmark_hygiene.md
+DF setup threads: doc/tasks/Accelerate_DF_cderi_setup.md
 
 Usage:
     mf = dft.RKS(mol, xc='PBE').density_fit()
@@ -15,9 +16,13 @@ Open issues / caveats:
 - DF.storage='auto' can silently spill to HDF5 when AO/GPU buffers eat max_memory;
   benchmarks should use storage='incore' + require_incore=True.
 - prepare_df_for_scf only hoists lifetime; it does not change contraction math.
+- During DF.build, temporarily raise OMP+BLAS threads (PYSCF_DF_BUILD_THREADS);
+  restore BLAS=1 afterward so SCF XC OpenMP does not nest with threaded BLAS.
 '''
 from __future__ import annotations
 
+import os
+from contextlib import contextmanager
 from dataclasses import replace
 
 # Profile record keys:
@@ -268,7 +273,73 @@ def apply_scf_kw(mf, scf_kw):
         setattr(mf, k, v)
 
 
-def prepare_df_for_scf(mf, storage=None, require_incore=False):
+def _df_build_nthreads(nthreads=None):
+    '''Resolve thread count for DF `_cderi` build (int3c OpenMP + BLAS TRSM).'''
+    if nthreads is not None:
+        return max(1, int(nthreads))
+    env = os.environ.get('PYSCF_DF_BUILD_THREADS', '').strip()
+    if env:
+        return max(1, int(env))
+    # Cap: oversubscription past ~physical cores rarely helps TRSM and can
+    # destabilize some BLAS/OpenMP mixes. Override with PYSCF_DF_BUILD_THREADS.
+    ncpu = os.cpu_count() or 4
+    return max(1, min(int(ncpu), 8))
+
+
+def _set_blas_threads(n):
+    '''Best-effort runtime BLAS thread set.
+
+    Prefer env-free ``lib.num_threads`` (OpenMP) for DF build — on this host
+    scipy TRSM tracks OMP, and ctypes ``mkl_set_num_threads`` on a second
+    ``CDLL('libmkl_rt.so')`` handle has SIGSEGV'd. Only poke OpenBLAS if MKL
+    is not the active libblas (optional, best-effort).
+    '''
+    import ctypes
+    n = int(n)
+    # Detect MKL as active BLAS without calling into a fresh mkl_rt handle.
+    try:
+        blas = ctypes.CDLL('libblas.so.3')
+        # If libblas is MKL, leave thread control to OpenMP (lib.num_threads).
+        # Identifying MKL: mkl_rt defines mkl_set_num_threads on the same link.
+        if hasattr(blas, 'mkl_set_num_threads'):
+            return 'mkl-via-omp'
+    except OSError:
+        pass
+    try:
+        ob = ctypes.CDLL('libopenblas.so.0')
+        if hasattr(ob, 'openblas_set_num_threads'):
+            ob.openblas_set_num_threads.argtypes = [ctypes.c_int]
+            ob.openblas_set_num_threads(n)
+            return 'openblas'
+    except OSError:
+        pass
+    return None
+
+
+@contextmanager
+def with_df_build_threads(nthreads=None, blas_after=1):
+    '''Raise OMP + BLAS threads for DF.build; restore OMP and pin BLAS after.
+
+    Why: SCF wants BLAS=1 (avoid nested OMP XC + threaded BLAS), but DF setup
+    is dominated by libcint int3c (OpenMP) + TRSM on `_cderi` (MKL/OpenBLAS).
+    See ``doc/tasks/Accelerate_DF_cderi_setup.md``.
+
+    ``nthreads``: int or None → ``PYSCF_DF_BUILD_THREADS`` or ``os.cpu_count()``.
+    ``blas_after``: BLAS threads to leave after the context (default 1).
+    '''
+    from pyscf import lib
+    n = _df_build_nthreads(nthreads)
+    omp_prev = lib.num_threads()
+    try:
+        lib.num_threads(n)
+        _set_blas_threads(n)
+        yield n
+    finally:
+        lib.num_threads(omp_prev)
+        _set_blas_threads(blas_after)
+
+
+def prepare_df_for_scf(mf, storage=None, require_incore=False, build_threads=None):
     '''Prepare invariant DF data and GPU buffers before ``mf.kernel()``.
 
     This does **not** invent a new DF algorithm. It only makes lifetime and
@@ -286,6 +357,10 @@ def prepare_df_for_scf(mf, storage=None, require_incore=False):
     require_incore : bool
         After build, raise ``RuntimeError`` unless ``_cderi`` is an in-RAM
         ndarray. Use in deterministic timing scripts.
+    build_threads : int or None
+        Temporary OMP/BLAS threads for ``df.build()`` only. ``None`` uses
+        ``PYSCF_DF_BUILD_THREADS`` or ``os.cpu_count()``. Pass ``1`` to
+        disable the bump (legacy nested-safe behaviour).
 
     Returns
     -------
@@ -297,7 +372,8 @@ def prepare_df_for_scf(mf, storage=None, require_incore=False):
     if storage is not None:
         dfobj.storage = storage
     if dfobj._cderi is None:
-        dfobj.build()
+        with with_df_build_threads(build_threads):
+            dfobj.build()
     kind, detail, nbytes = dfobj.describe_cderi()
     if require_incore and kind != 'incore':
         raise RuntimeError(

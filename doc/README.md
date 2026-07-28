@@ -25,6 +25,7 @@ Notes, architecture reports, and agent guidance for PySCF OpenCL DFT GPU work an
 - **GPU_optimixation_experience.md** — lessons learned: strategies, caveats, disproved assumptions, generalization from GPU XC optimization
 - **dft_profiling_results.md** — CPU DFT baseline timings (`profile_dft.py`), grid-level and thread sweeps
 - **dimer_scan_benchmarks.md** — inter-fragment distance scans: `--n0` fragment split, all XC paths, E(z) parity results (H₂O, formic)
+- **GTO_FDBM_grid_projection.md** — GPU DM→ρ on FDBM Cartesian voxels (tiled Hermite); multi-ζ vs split-ζ; GPU task build; pentacene ~170× vs numint
 - **acceptance_2026-07-11.md** — CPU/GPU rigor and performance acceptance report; RTX 3090 large-molecule strict Amdahl profile and static-preparation results
 
 ## OpenCL XC — chronological reports
@@ -45,3 +46,7 @@ Notes, architecture reports, and agent guidance for PySCF OpenCL DFT GPU work an
 - **AGENTS/protocols/** — domain and general protocols (parity checking, performance optimization, quantum mechanics context)
 - **AGENTS/workflows/** — pre/post inventory checklists for agent tasks
 - **AGENTS/agentic_debugging_principles.md** — cross-cutting debugging principles for scientific code
+
+## Tasks
+
+- **tasks/** — active fork tasks (SCF setup, FDBM GTO ρ, DF `_cderi`); see `tasks/README.md`

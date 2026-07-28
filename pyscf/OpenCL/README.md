@@ -13,10 +13,13 @@ OpenCL GPU backend for DFT grid XC (ρ, PBE vxc, vmat) and density-fitting J/K. 
 - **tile_config.py** — compile-time `NPTILE`, `NATILE`, `WGS_VMAT`; env overrides; **split-K profile may recompile with different WGS** (`_ensure_splitk_tile_config`)
 - **df_jk.py** — RI density-fitting J/K on GPU (separate from XC)
 - **grid_screen.py** — atom-tile screening from Hermite radial tails
+- **grid_gto.py** / **gto_grid.cl** — FDBM uniform-grid GTO ρ (tiled Hermite, multi-ζ + split-ζ, GPU box build); report `doc/GTO_FDBM_grid_projection.md`; test `expamples_prokop/test_gto_grid_rho.py`
+- **LCAO_grid.cl** / **Grid_dftb.py** — DFTB STO projector reference (spammm `OpenCLBase`; not production in-fork)
 - **buffers.py** — shared OpenCL buffer helpers
 - **__init__.py** — device init, `PROFILING_ENABLE` queue, kernel program cache
 
 Cookbook: `/home/prokop/git/pyscf/doc/opencl_gpu_paths_cookbook.md`  
+FDBM ρ: `/home/prokop/git/pyscf/doc/GTO_FDBM_grid_projection.md`  
 Benchmarks: `/home/prokop/git/pyscf/doc/GPU_benchmark.md` · Full-cycle Amdahl: `/home/prokop/git/pyscf/doc/acceptance_2026-07-11.md` · Experience: `/home/prokop/git/pyscf/doc/GPU_optimixation_experience.md`
 
 **Profiling:** queue must use `PROFILING_ENABLE`; stage times in `plan.last_timing` when `profile=True`. See `gpu_timing.py`.

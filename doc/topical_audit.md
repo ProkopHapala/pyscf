@@ -19,8 +19,8 @@ GPU offload of the RKS exchange–correlation grid integral (ρ projection → P
 | `pyscf/OpenCL/hermite_spline.py` + `radial_hermite.py` | active | Host radial table build; mapped u-grid, cubic/quintic |
 | `pyscf/OpenCL/ao_hermite.py` — GPU Hermite AO setup | active | Optional pre-SCF AO materialization (`ao_proj='hermite_gpu'`) |
 | `pyscf/OpenCL/grid_screen.py` — atom tile screening | active | Rcut from Hermite tails; sparse pair atom lists |
-| `pyscf/OpenCL/df_jk.py` — RI J/K on GPU | active | Separate from XC; `mf.with_df.backend=2` |
-| `pyscf/OpenCL/gpu_profiles.py` | active | named profiles plus static `prepare_df_for_scf`; `df_storage` / `require_df_incore`; cookbook + `doc/df_storage_and_benchmark_hygiene.md` |
+| `pyscf/OpenCL/df_jk.py` — RI J/K on GPU | active | Cycle J on device; **`_cderi` build still CPU** — next GPU target: TRSM + resident B (`doc/tasks/Accelerate_DF_cderi_setup.md`) |
+| `pyscf/OpenCL/gpu_profiles.py` | active | profiles + `prepare_df_for_scf` / `with_df_build_threads` (OMP bump; ~5% vs OMP=4); DF setup task linked |
 | `pyscf/df/df.py` — `DF.storage` | active | `'auto'\|'incore'\|'outcore'`; `describe_cderi()`; fail-loud incore |
 | `expamples_prokop/profile_amdahl_budget.py` | active | setup vs cycle vs full-job budget; `--df-storage` default `incore` |
 | `expamples_prokop/profile_xc_stages_benzene.py` | active | Per-stage wall vs CL timing; benzene benchmark driver for `doc/GPU_benchmark.md` |
@@ -57,6 +57,7 @@ GPU offload of the RKS exchange–correlation grid integral (ρ projection → P
 - K matrix on GPU via DF exists but PBE RKS production profile uses J only
 - `generate_pbe_cl.py` must be re-run when updating libxc PBE source
 - **DF `storage='auto'`** can silently spill `_cderi` to HDF5 when AO/GPU buffers compete for `max_memory` — always check `describe_cderi()` in large-mol benches (`doc/df_storage_and_benchmark_hygiene.md`)
+- **DF `_cderi` build** remains **~5–6 s** on PTCDA def2-SVP after XC setup fixes; selective OMP bump during `df.build` is only ~5% vs ambient OMP=4 (**unsatisfactory**). Next: geometry amortize, GPU TRSM + device-resident B, host strip pipeline — `doc/tasks/Accelerate_DF_cderi_setup.md`
 - **AO modes:** `ao_mode='cache'` (full χ) or `'stream'` (`stream_grid.c`, no full χ; GGA local OK) via `prepare_smalldft_for_scf`
 - **`get_veff` overlap:** GPU XC ∥ CPU DF-J when `overlap_j_xc=True` (`pyscf/dft/rks.py`); NVIDIA OpenCL + host f64 J
 
@@ -133,3 +134,38 @@ Inter-fragment distance scans (E_bind vs separation) are the acceptance test for
 
 - **gpu_gto** H₂O scan deviation (~0.1 kcal/mol) — investigate; formic within spec
 - DFTB reference overlay is not a parity target (qualitative shape only)
+
+---
+
+## FDBM GTO density on uniform Cartesian grid
+
+### Summary
+
+GPU projector for pySCF density matrices onto FDBM AFM real-space cubes (uniform Å lattice). Tiled 8³ Hermite Cartesian AOs + dense DM contraction; multi-ζ shell lists; GPU task build borrowed from DFTB LCAO. Distinct from XC `rho_gga_*` (Becke grids). Report: `doc/GTO_FDBM_grid_projection.md`.
+
+### Implementations
+
+| Location | Status | Notes |
+|----------|--------|-------|
+| `pyscf/OpenCL/grid_gto.py` — `GTOGridProjector` | experimental | `project_multizeta` / `project_split_zeta`; Hermite tables; Bohr grid_spec |
+| `pyscf/OpenCL/gto_grid.cl` | experimental | density + cross + count/fill/compact tasks |
+| `pyscf/OpenCL/radial_hermite.py` / `hermite_spline.py` | active | Shared contracted radial tables (also XC) |
+| `pyscf/OpenCL/LCAO_grid.cl` + `Grid_dftb.py` | reference | DFTB STO path / spammm import — **not** wired in-fork |
+| `pyscf/dft/numint.py` `eval_ao`+`eval_rho` | active | CPU FDBM fallback / parity baseline |
+| `expamples_prokop/test_gto_grid_rho.py` | active | H2O / pentacene / PTCDA CLI; `--skip-ref` |
+
+### Parity Status
+
+| Pair | Tolerance / result | Test reference |
+|------|-------------------|----------------|
+| multizeta / split vs `numint` (H₂O) | max\|Δ\| ~1e-5 | `debug/gto_grid_rho/h2o_rho_compare.png` |
+| multizeta vs split | ~1e-6 | same |
+| pentacene FDBM box vs `numint` | ∫ρ≈Ne; max\|Δ\|~5e-4 full grid; sample ~1e-5 | `test_gto_grid_rho.py --mol pentacene` |
+| wall vs CPU numint (pentacene 5.8M pts) | **~0.10 s vs 17.7 s** (~170×) after GPU boxes | `doc/GTO_FDBM_grid_projection.md` |
+
+### Open Issues
+
+- Not yet hooked into spammm `get_density_from_pyscf` / AFM pipeline
+- PTCDA full-grid bench pending
+- Persistent buffers + reuse SCF Hermite tables
+- Per-shell rcut (atom max rcut over-screens diffuse shells)

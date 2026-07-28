@@ -484,16 +484,25 @@ class XCGridPlan:
         self.wv_full = np.empty(4 * self.ngrids, dtype=np.float32)
         return True
 
-    def _get_ao_hermite(self, r0_ang=0.002, du=0.02, rmax_ang=None, spline_order='cubic'):
-        key = (float(r0_ang), float(du), None if rmax_ang is None else float(rmax_ang), str(spline_order))
+    def _get_ao_hermite(self, r0_ang=0.002, du=0.02, rmax_ang=None, spline_order='cubic', rmax_mode=None):
+        '''Build/cached Hermite AO evaluator.
+
+        rmax_mode: ``bbox`` (default, cheap overestimate) | ``corner`` | ``exact`` (legacy O(G·N)).
+        Env ``PYSCF_RMAX_MODE`` or kwarg; only used when ``rmax_ang is None``.
+        '''
+        from .grid_screen import estimate_rmax_ang, DEFAULT_RMAX_MODE
+        if rmax_mode is None:
+            rmax_mode = DEFAULT_RMAX_MODE
+        key = (float(r0_ang), float(du), None if rmax_ang is None else float(rmax_ang), str(spline_order), str(rmax_mode))
         if getattr(self, '_ao_hermite_key', None) == key:
             return self.ao_hermite
         if rmax_ang is None:
-            from pyscf.data import nist
-            rmax_ang = float(np.max(np.linalg.norm(self.grids.coords[:, None, :] - self.mol.atom_coords()[None, :, :], axis=2)) * nist.BOHR + 0.2)
+            rmax_ang = estimate_rmax_ang(self.grids.coords, self.mol.atom_coords(), mode=rmax_mode)
         from .ao_hermite import OpenCLAOHermiteEvaluator
         self.ao_hermite = OpenCLAOHermiteEvaluator(self.mol, r0_ang=r0_ang, du=du, rmax_ang=max(rmax_ang, 8.0), midpoint_fit=True, spline_order=spline_order)
         self._ao_hermite_key = key
+        self._rmax_ang_used = float(max(rmax_ang, 8.0))
+        self._rmax_mode_used = str(rmax_mode)
         return self.ao_hermite
 
     def nr_rks_hermite_ao(self, dm, r0_ang=0.002, du=0.02, rmax_ang=None):
@@ -1252,7 +1261,7 @@ class XCGridPlan:
     def _nr_rks_precomputed_gpu_dense(self, dm, profile=False):
         return self._nr_rks_precomputed_gpu(dm, profile=profile)
 
-    def setup_onthefly(self, r0_ang=0.002, du=0.02, rmax_ang=None, xc_eval='gpu', gpu_xc='auto', spline_order='cubic', vmat_mode='otf', vmat_grid_splits=1, rho_mode='hermite', screen_eps=1e-7):
+    def setup_onthefly(self, r0_ang=0.002, du=0.02, rmax_ang=None, xc_eval='gpu', gpu_xc='auto', spline_order='cubic', vmat_mode='otf', vmat_grid_splits=1, rho_mode='hermite', screen_eps=1e-7, screen_backend=None, rmax_mode=None):
         '''One-time prep before SCF: OpenCL compile, Hermite tables, GPU buffers, kernel args.
 
         xc_eval: 'gpu' (default, PBE on device) | 'cpu' (libxc debug with rho D2H).
@@ -1261,6 +1270,8 @@ class XCGridPlan:
         vmat_mode: 'otf' | 'radial_precomp' | 'radial_screened' (NEW screened radial vmat).
         vmat_grid_splits: split radial-precomp vmat over grid chunks; 1 keeps the original kernel.
         screen_eps: radial-tail cutoff for grid_screen (radial_screened only).
+        screen_backend: ``fast`` (default) | ``ref`` — see ``grid_screen.DEFAULT_SCREEN_BACKEND``.
+        rmax_mode: ``bbox`` (default) | ``corner`` | ``exact`` — Hermite table extent; see ``estimate_rmax_ang``.
         '''
         from . import init_device
         from .grid_screen import compute_atom_rcut, build_gtile_atom_lists
@@ -1268,7 +1279,7 @@ class XCGridPlan:
         self.ctx = get_ctx()
         self.queue = get_queue()
         self.prg = get_prg()
-        ao_eval = self._get_ao_hermite(r0_ang=r0_ang, du=du, rmax_ang=rmax_ang, spline_order=spline_order)
+        ao_eval = self._get_ao_hermite(r0_ang=r0_ang, du=du, rmax_ang=rmax_ang, spline_order=spline_order, rmax_mode=rmax_mode)
         ncart = ao_eval.plan.ncart
         natoms = ao_eval.natoms
         ngrids = self.ngrids
@@ -1361,7 +1372,8 @@ class XCGridPlan:
         if need_screen:
             atom_rcut = compute_atom_rcut(ao_eval.plan, eps=screen_eps, margin_bohr=0.5)
             screen = build_gtile_atom_lists(
-                self.grids.coords, ao_eval.atom_coords[:, :3], atom_rcut, NPTILE, natoms, pair_screen=True)
+                self.grids.coords, ao_eval.atom_coords[:, :3], atom_rcut, NPTILE, natoms,
+                pair_screen=True, backend=screen_backend)
             screen_stats = screen['stats']
             gao = np.ascontiguousarray(screen['gtile_atom_off'], dtype=np.int32)
             gal = np.ascontiguousarray(screen['gtile_atom_list'], dtype=np.int32)

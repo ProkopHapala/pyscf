@@ -16,7 +16,10 @@ Usage:
 Open issues / caveats:
 - DF.storage='auto' can silently spill to HDF5 when AO/GPU buffers eat max_memory;
   benchmarks should use storage='incore' + require_incore=True.
-- prepare_df_for_scf only hoists lifetime; it does not change contraction math.
+- prepare_df_for_scf default ``build_mode='full'`` is the reference host `_cderi` path.
+  ``build_mode='compact_gpu'`` (env ``PYSCF_DF_BUILD_MODE``) skips host tensor and builds
+  screened B on GPU; requires ``with_df.backend & 2`` (J-only). See
+  ``doc/reports/2026-07-SCF_setup_breakdown.md``.
 - During DF.build, temporarily raise OMP+BLAS threads (PYSCF_DF_BUILD_THREADS);
   restore BLAS=1 afterward so SCF XC OpenMP does not nest with threaded BLAS.
 '''
@@ -200,16 +203,36 @@ GPU_PROFILES = {
     },
     'fast_full_gpu': {
         'label': 'fast_full_gpu',
-        'description': 'OTF + GPU PBE + GPU DF J. Fastest per cycle; relaxed SCF tolerances for f32.',
+        'description': 'OTF + GPU PBE + GPU DF J (f32). Relaxed SCF tol (conv_tol=1e-3) matches ~mHa DF offset; not for tight-energy AFM.',
         'mf_backend': 2,
         'df_backend': 2,
         'xc_path': 'onthefly',
         'setup_kw': {'xc_eval': 'gpu', 'gpu_xc': 'auto'},
-        'scf_kw': {'conv_tol': 1e-6, 'conv_tol_grad': 1e-4},
+        'scf_kw': {'conv_tol': 1e-3, 'conv_tol_grad': 1e-3},
+        'df_build_mode': 'full',
         'accuracy': {
-            'vxc_max_vs_cpu': '~8e-6 per veff; ~7e-5 Ha energy offset possible',
-            'energy_note': '~0.04 kcal/mol vs tight CPU; sufficient for many applications.',
-            'converges_default_scf': True,
+            'vxc_max_vs_cpu': '~8e-6 per veff',
+            'energy_note': '|ΔE| vs CPU DF ~8 mHa; conv_tol>=1e-3 required for GPU DF-J',
+            'converges_default_scf': False,  # oscillates; ‖g‖~1e-3 plateau (pentacene 2026-07)
+            'gpu_df_j_rel_vs_cpu': '~5e-6',
+            'gpu_df_energy_offset_ha': '~8e-3',
+        },
+    },
+    'fast_full_gpu_compact': {
+        'label': 'fast_full_gpu_compact',
+        'description': 'OTF + GPU PBE + compact GPU DF (screened int3c + FP32 whitening). Same f32 DF accuracy envelope as fast_full_gpu; conv_tol>=1e-3.',
+        'mf_backend': 2,
+        'df_backend': 2,
+        'xc_path': 'onthefly',
+        'setup_kw': {'xc_eval': 'gpu', 'gpu_xc': 'auto'},
+        'scf_kw': {'conv_tol': 1e-3, 'conv_tol_grad': 1e-3},
+        'df_build_mode': 'compact_gpu',
+        'accuracy': {
+            'vxc_max_vs_cpu': 'same class as fast_full_gpu',
+            'energy_note': '|ΔE| vs CPU DF ~6–8 mHa; see doc/reports/2026-07-SCF_setup_breakdown.md',
+            'converges_default_scf': False,  # oscillates; ‖g‖~1e-3 plateau (pentacene 2026-07)
+            'gpu_df_j_rel_vs_cpu': '~5e-6',
+            'gpu_df_energy_offset_ha': '~6e-3',
         },
     },
     'legacy_tiled_rowmajor': {
@@ -340,12 +363,16 @@ def with_df_build_threads(nthreads=None, blas_after=1):
         _set_blas_threads(blas_after)
 
 
-def prepare_df_for_scf(mf, storage=None, require_incore=False, build_threads=None):
+def prepare_df_for_scf(mf, storage=None, require_incore=False, build_threads=None,
+                       build_mode=None, compact_cutoff=None, panel_pairs=None):
     '''Prepare invariant DF data and GPU buffers before ``mf.kernel()``.
 
-    This does **not** invent a new DF algorithm. It only makes lifetime and
-    storage policy explicit so the first SCF cycle is not polluted by a
-    hidden ``df.build()`` (and so benchmarks do not silently flip to HDF5).
+    Lifetime / storage hygiene plus optional DF **build algorithm** switch:
+
+    - ``build_mode='full'`` (default, also ``PYSCF_DF_BUILD_MODE``): reference
+      host ``df.build()`` → `_cderi` → GPU upload when ``backend & 2``.
+    - ``build_mode='compact_gpu'``: screened compact FP64 int3c + GPU FP32
+      whitening; no host `_cderi`; requires GPU DF-J. J-only.
 
     Parameters
     ----------
@@ -353,49 +380,88 @@ def prepare_df_for_scf(mf, storage=None, require_incore=False, build_threads=Non
         Must already have ``mf.with_df`` (``density_fit()``).
     storage : {None, 'auto', 'incore', 'outcore'}
         If set, assigns ``mf.with_df.storage`` before build. ``None`` leaves
-        the current value (default ``'auto'``). See
-        ``doc/df_storage_and_benchmark_hygiene.md``.
+        the current value (default ``'auto'``). Ignored for ``compact_gpu``
+        (no host tensor). See ``doc/df_storage_and_benchmark_hygiene.md``.
     require_incore : bool
-        After build, raise ``RuntimeError`` unless ``_cderi`` is an in-RAM
-        ndarray. Use in deterministic timing scripts.
+        After ``full`` build, raise unless ``_cderi`` is an in-RAM ndarray.
+        For ``compact_gpu``, requires a live device-resident compact plan.
     build_threads : int or None
-        Temporary OMP/BLAS threads for ``df.build()`` only. ``None`` uses
-        ``PYSCF_DF_BUILD_THREADS`` or ``os.cpu_count()``. Pass ``1`` to
-        disable the bump (legacy nested-safe behaviour).
+        Temporary OMP/BLAS threads for host DF work only.
+    build_mode : {None, 'full', 'compact_gpu'}
+        ``None`` → env ``PYSCF_DF_BUILD_MODE`` or ``'full'``.
+    compact_cutoff, panel_pairs :
+        Compact-path Schwarz cutoff and int3c panel width.
 
     Returns
     -------
     mf
     '''
+    from pyscf.OpenCL.df_jk import (
+        resolve_df_build_mode, prepare_df_jk_plan, clear_df_jk_plan_cache,
+        uses_gpu_df_j, apply_gpu_df_scf_tolerances)
+
     dfobj = getattr(mf, 'with_df', None)
     if dfobj is None:
         return mf
-    if storage is not None:
-        dfobj.storage = storage
-    if dfobj._cderi is None:
+    mode = resolve_df_build_mode(build_mode)
+    dfobj._df_build_mode = mode
+    clear_df_jk_plan_cache(dfobj)
+
+    if mode == 'compact_gpu':
+        if not (getattr(dfobj, 'backend', 1) & 2):
+            raise ValueError(
+                "prepare_df_for_scf(build_mode='compact_gpu') needs "
+                "with_df.backend & 2. Use build_mode='full' for CPU DF / reference.")
         with with_df_build_threads(build_threads):
-            dfobj.build()
-    kind, detail, nbytes = dfobj.describe_cderi()
-    if require_incore and kind != 'incore':
-        raise RuntimeError(
-            f'prepare_df_for_scf(require_incore=True) but _cderi is {kind} '
-            f'({detail}). Raise max_memory, set storage="incore", or free '
-            f'competing buffers. See doc/df_storage_and_benchmark_hygiene.md')
-    if dfobj.backend & 2:
-        from pyscf.OpenCL.df_jk import prepare_df_jk_plan
-        mf._gpu_df_jk_plan = prepare_df_jk_plan(dfobj, mf.mol.nao_nr())
+            plan = prepare_df_jk_plan(
+                dfobj, mf.mol.nao_nr(), build_mode='compact_gpu',
+                cutoff=compact_cutoff, panel_pairs=panel_pairs)
+        mf._gpu_df_jk_plan = plan
+        meta = getattr(dfobj, '_cderi_compact_meta', {}) or {}
+        kind, detail, nbytes = 'device', (
+            f"compact_f32({meta.get('naux')},{meta.get('ncompact')}) "
+            f"retain={meta.get('retain_frac', 0):.3f}"), int(meta.get('nbytes', 0))
+        if require_incore and plan.bufCderi is None:
+            raise RuntimeError('compact_gpu DF plan missing device B buffer')
+    else:
+        if storage is not None:
+            dfobj.storage = storage
+        if dfobj._cderi is None:
+            with with_df_build_threads(build_threads):
+                dfobj.build()
+        kind, detail, nbytes = dfobj.describe_cderi()
+        if require_incore and kind != 'incore':
+            raise RuntimeError(
+                f'prepare_df_for_scf(require_incore=True) but _cderi is {kind} '
+                f'({detail}). Raise max_memory, set storage="incore", or free '
+                f'competing buffers. See doc/df_storage_and_benchmark_hygiene.md')
+        if dfobj.backend & 2:
+            mf._gpu_df_jk_plan = prepare_df_jk_plan(
+                dfobj, mf.mol.nao_nr(), build_mode='full')
     mf._df_prepared = True
     mf._df_storage_kind = kind
     mf._df_cderi_detail = detail
     mf._df_cderi_nbytes = nbytes
+    mf._df_build_mode = mode
+    if uses_gpu_df_j(dfobj):
+        apply_gpu_df_scf_tolerances(mf)
     return mf
 
 
 def assert_df_incore(mf, where='assert_df_incore'):
-    '''Fail loud if DF tensor is missing or on disk (benchmark guard).'''
+    '''Fail loud if DF tensor is missing or on disk (benchmark guard).
+
+    Accepts device-resident compact GPU B when ``_df_build_mode='compact_gpu'``.
+    '''
     dfobj = getattr(mf, 'with_df', None)
     if dfobj is None:
         raise RuntimeError(f'{where}: mf has no with_df')
+    mode = getattr(mf, '_df_build_mode', getattr(dfobj, '_df_build_mode', 'full'))
+    if mode == 'compact_gpu':
+        plan = mf.__dict__.get('_gpu_df_jk_plan')
+        if plan is None or getattr(plan, 'bufCderi', None) is None:
+            raise RuntimeError(f'{where}: compact_gpu mode but no device DF plan')
+        return 'device', getattr(dfobj, '_cderi_compact_meta', {})
     kind, detail, _ = dfobj.describe_cderi()
     if kind != 'incore':
         raise RuntimeError(
@@ -429,7 +495,7 @@ def _ensure_splitk_tile_config(setup_kw, quiet=True):
 
 
 def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
-                      df_storage=None, require_df_incore=False):
+                      df_storage=None, require_df_incore=False, df_build_mode=None):
     '''Configure mf and prepare invariant XC/DF state before SCF.
 
     With ``setup=True``, grids, GPU XC state, DF tensors, and GPU DF-J
@@ -438,11 +504,20 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
 
     ``df_storage`` / ``require_df_incore`` are forwarded to
     :func:`prepare_df_for_scf` (see ``doc/df_storage_and_benchmark_hygiene.md``).
+    ``df_build_mode`` overrides profile / env: ``full`` (reference) or
+    ``compact_gpu``. Profile key ``df_build_mode`` is used when this arg is None.
     '''
     prof = get_profile(name)
     mf.backend = prof['mf_backend']
     apply_scf_kw(mf, prof.get('scf_kw', {}))
     df_backend = prof.get('df_backend')
+    mode = df_build_mode if df_build_mode is not None else prof.get('df_build_mode')
+    if mode is not None:
+        from pyscf.OpenCL.df_jk import resolve_df_build_mode
+        mode = resolve_df_build_mode(mode)
+    if mode == 'compact_gpu':
+        # Compact path has no host `_cderi`; force GPU DF-J.
+        df_backend = 2 if df_backend is None else (int(df_backend) | 2)
     if df_backend is not None and 'with_df' in mf.__dict__ and mf.with_df is not None:
         mf.with_df.backend = df_backend
     xc_path = prof.get('xc_path')
@@ -465,7 +540,8 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
         else:
             raise ValueError(f'profile {name!r}: xc_path={xc_path!r}')
     if setup:
-        prepare_df_for_scf(mf, storage=df_storage, require_incore=require_df_incore)
+        prepare_df_for_scf(mf, storage=df_storage, require_incore=require_df_incore,
+                           build_mode=mode)
     mf._gpu_profile_name = name
     return mf
 

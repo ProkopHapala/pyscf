@@ -139,16 +139,23 @@ def print_gpu_xc_acc(mf):
     log(f'  {"host_xc_pcie":22s} total={host_total:9.1f} ms  per_cycle={host_total/n_cycles:7.1f} ms')
 
 
-def build_mf(mol_name, basis, grid_level, use_df, conv_tol, max_cycle, xyz_dir=_XYZ_DIR):
+def build_mf(mol_name, basis, grid_level, use_df, conv_tol, max_cycle, xyz_dir=_XYZ_DIR,
+             auxbasis=None, max_memory=None):
     xyz_path = os.path.join(xyz_dir, f'{mol_name}.xyz')
     mol = gto.M(atom=read_xyz(xyz_path), basis=basis, verbose=0)
+    if max_memory is not None:
+        mol.max_memory = max_memory
     mf = dft.RKS(mol, xc='PBE')
     mf.grids.level = grid_level
     mf.conv_tol = conv_tol
     mf.conv_tol_grad = 1e-5
     mf.max_cycle = max_cycle
+    if max_memory is not None:
+        mf.max_memory = max_memory
     if use_df:
-        mf = mf.density_fit()
+        mf = mf.density_fit(auxbasis=auxbasis) if auxbasis else mf.density_fit()
+        if max_memory is not None:
+            mf.with_df.max_memory = max_memory
     return mf
 
 
@@ -157,10 +164,11 @@ _MODE_TO_PROFILE = {
     'gpu_otf': 'production_otf',
     'gpu_coalesced': 'production_coalesced',
     'gpu_full': 'fast_full_gpu',
+    'gpu_full_compact': 'fast_full_gpu_compact',
 }
 
 
-def configure_mode(mf, mode):
+def configure_mode(mf, mode, df_storage='incore', df_build_mode=None):
     mf.__dict__.pop('_xc_gpu_plan', None)
     mf.__dict__.pop('_gpu_timing_acc', None)
     mf.__dict__.pop('_gpu_profile', None)
@@ -168,14 +176,18 @@ def configure_mode(mf, mode):
         mf.backend = 1
         if 'with_df' in mf.__dict__ and mf.with_df is not None:
             mf.with_df.backend = 1
+            mf.with_df._df_build_mode = 'full'
         from pyscf.OpenCL.gpu_profiles import prepare_df_for_scf
-        prepare_df_for_scf(mf)
+        prepare_df_for_scf(mf, storage=df_storage, require_incore=(df_storage == 'incore'),
+                           build_mode='full')
         return mf
     from pyscf.OpenCL import init_device
     from pyscf.OpenCL.gpu_profiles import apply_gpu_profile
     init_device(quiet=True)
     prof_name = _MODE_TO_PROFILE[mode]
-    apply_gpu_profile(mf, prof_name, setup=True)
+    apply_gpu_profile(mf, prof_name, setup=True, df_storage=df_storage,
+                      require_df_incore=(df_storage == 'incore'),
+                      df_build_mode=df_build_mode)
     mf._gpu_profile = True
     return mf
 
@@ -214,9 +226,14 @@ def main():
     ap = argparse.ArgumentParser(description='Full SCF profile: CPU vs GPU')
     ap.add_argument('--mols', nargs='+', default=['benzene'], choices=['benzene', 'pentacene', 'PTCDA'])
     ap.add_argument('--mode', nargs='+', default=['cpu', 'gpu_otf', 'gpu_full'],
-                    choices=['cpu', 'gpu_otf', 'gpu_coalesced', 'gpu_full'])
+                    choices=['cpu', 'gpu_otf', 'gpu_coalesced', 'gpu_full', 'gpu_full_compact'])
     ap.add_argument('--basis', default='ccpvdz')
+    ap.add_argument('--auxbasis', default=None,
+                    help='DF auxbasis (default: PySCF auto for basis)')
     ap.add_argument('--grid-level', type=int, default=3)
+    ap.add_argument('--df-storage', default='incore', choices=['auto', 'incore', 'outcore'])
+    ap.add_argument('--df-build-mode', default=None, choices=['full', 'compact_gpu'],
+                    help='Override profile DF build (full=reference host `_cderi`)')
     ap.add_argument('--conv-tol', type=float, default=1e-8)
     ap.add_argument('--max-cycle', type=int, default=50, help='SCF iterations; use 1 for one-cycle Amdahl profiling')
     ap.add_argument('--no-df', action='store_true')
@@ -239,19 +256,21 @@ def main():
         log(f'\n{"="*72}')
         log(f'MOLECULE: {mol_name}  MODE: {mode}  basis={args.basis}  grid={args.grid_level}  DF={use_df}')
         t_build = time.perf_counter()
-        mf = build_mf(mol_name, args.basis, args.grid_level, use_df, args.conv_tol, args.max_cycle)
+        mf = build_mf(mol_name, args.basis, args.grid_level, use_df, args.conv_tol, args.max_cycle,
+                      auxbasis=args.auxbasis, max_memory=12000)
         build_ms = (time.perf_counter() - t_build) * 1e3
         nao = mf.mol.nao_nr()
         _timers.clear()
         t_setup = time.perf_counter()
-        configure_mode(mf, mode)
+        configure_mode(mf, mode, df_storage=args.df_storage, df_build_mode=args.df_build_mode)
         setup_ms = (time.perf_counter() - t_setup) * 1e3
         prof_name = _MODE_TO_PROFILE.get(mode)
         if prof_name:
             from pyscf.OpenCL.gpu_profiles import get_profile
             p = get_profile(prof_name)
             log(f'  profile={prof_name}  scf_tol={p.get("scf_kw")}  note={p.get("accuracy", {}).get("energy_note", "")}')
-        log(f'  nao={nao}  backend={getattr(mf,"backend",1)}  df_backend={getattr(mf.with_df,"backend",1) if use_df else "n/a"}')
+        df_mode = getattr(mf, '_df_build_mode', getattr(getattr(mf, 'with_df', None), '_df_build_mode', 'full'))
+        log(f'  nao={nao}  backend={getattr(mf,"backend",1)}  df_backend={getattr(mf.with_df,"backend",1) if use_df else "n/a"}  df_build={df_mode}  df_kind={getattr(mf,"_df_storage_kind",None)}')
 
         do_prof = args.profile and (mode == args.mode[-1] and mol_name == args.mols[-1])
         out = run_scf(mf, do_prof)
@@ -267,18 +286,22 @@ def main():
 
     log(f'\n{"="*72}')
     log('SUMMARY')
-    log(f'{"molecule":<12} {"mode":<16} {"cycles":>6} {"wall_s":>8} {"ms/cyc":>8} {"conv":>5}')
+    log(f'{"molecule":<12} {"mode":<18} {"cycles":>6} {"setup_s":>8} {"scf_s":>8} {"ms/cyc":>8} {"conv":>5} {"E":>16}')
     for r in rows:
         ms = r['wall_s'] / max(r['cycles'], 1) * 1e3
-        log(f'{r["molecule"]:<12} {r["mode"]:<16} {r["cycles"]:>6} {r["wall_s"]:>8.2f} {ms:>8.1f} {str(r["converged"]):>5}')
+        log(f'{r["molecule"]:<12} {r["mode"]:<18} {r["cycles"]:>6} {r["setup_ms"]/1e3:>8.2f} {r["wall_s"]:>8.2f} {ms:>8.1f} {str(r["converged"]):>5} {r["energy"]:16.10f}')
     for mol_name in args.mols:
         cpu = next((r for r in rows if r['molecule'] == mol_name and r['mode'] == 'cpu'), None)
-        if cpu is None:
+        ref = cpu or next((r for r in rows if r['molecule'] == mol_name and r['mode'] == 'gpu_full'), None)
+        if ref is None:
             continue
-        cpu_ms = cpu['wall_s'] / max(cpu['cycles'], 1) * 1e3
-        for r in (x for x in rows if x['molecule'] == mol_name and x['mode'] != 'cpu'):
+        ref_ms = ref['wall_s'] / max(ref['cycles'], 1) * 1e3
+        for r in (x for x in rows if x['molecule'] == mol_name and x is not ref):
             gpu_ms = r['wall_s'] / max(r['cycles'], 1) * 1e3
-            log(f'  {mol_name} {r["mode"]} speedup vs cpu: {cpu_ms/gpu_ms:.2f}x per cycle')
+            dE = r['energy'] - ref['energy']
+            log(f'  {mol_name} {r["mode"]} vs {ref["mode"]}: '
+                f'dE={dE:+.6e} Ha  setup {ref["setup_ms"]/r["setup_ms"]:.2f}x  '
+                f'per_cycle {ref_ms/gpu_ms:.2f}x')
     if args.json:
         with open(args.json, 'w') as f:
             json.dump(rows, f, indent=2)

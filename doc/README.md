@@ -24,7 +24,7 @@ Notes, architecture, and agent guidance for PySCF OpenCL DFT GPU work and CPU sm
 - **opencl-xc-developer-guide.md** — hot-path checklist, hoisting, debugging workflow
 - **opencl-kernel-cookbook.md** — kernel design rules (gather/scatter, tiling, local mem)
 - **opencl_rho_precomp_layout.md** — ρ projection memory layout (precomp GTO path)
-- **df_storage_and_benchmark_hygiene.md** — DF `storage`, HDF5 traps, Amdahl hygiene (short living note); detailed report → [`reports/DF_cderi_setup_and_hygiene.md`](reports/DF_cderi_setup_and_hygiene.md); e2e setup A0→A2 → [`reports/2026-07-SCF_setup_breakdown.md`](reports/2026-07-SCF_setup_breakdown.md)
+- **df_storage_and_benchmark_hygiene.md** — DF `storage`, HDF5 traps, Amdahl hygiene; **GPU f32 DF accuracy / conv_tol floors**; detailed report → [`reports/DF_cderi_setup_and_hygiene.md`](reports/DF_cderi_setup_and_hygiene.md); e2e + SCF figure → [`reports/2026-07-SCF_setup_breakdown.md`](reports/2026-07-SCF_setup_breakdown.md)
 - **quintic_hermite_spline.md** — cubic vs quintic Hermite radial spline study
 - **Optimization_guidelines.md** — critique / refinement notes for perf skills
 - **topical_audit.md** — implementation map, parity status, open issues

@@ -125,6 +125,25 @@ If a new “J got 10× slower” mystery appears: **first** print `mf.with_df.de
 
 ---
 
+## GPU f32 DF-J accuracy and SCF tolerances
+
+**Constants (SSOT):** `pyscf/OpenCL/df_jk.py` — `GPU_DF_J_REL_VS_CPU`, `GPU_DF_ENERGY_OFFSET_HA`, `GPU_DF_SCF_CONV_TOL`, `GPU_DF_SCF_CONV_TOL_GRAD`.
+
+| quantity | typical bound | implication |
+|----------|--------------:|-------------|
+| J vs CPU DF (rel) | ~5×10⁻⁶ | matrix parity is fine |
+| ΔE_Coul / converged E offset | ~6–9×10⁻³ Ha | **wrong SCF potential** if GPU DF-J |
+| `conv_tol` with GPU DF | **≥ 1×10⁻³ Ha** | tighter → never converges |
+| `conv_tol_grad` with GPU DF | **≥ 1×10⁻³** | ‖g‖ plateaus ~1.3×10⁻³ |
+
+`prepare_df_for_scf` calls `apply_gpu_df_scf_tolerances()` when `with_df.backend & 2` — warns and raises looser floors.
+
+**Tight energy / AFM:** `with_df.backend=1` (CPU DF), `build_mode='full'`. Do not benchmark SCF convergence with `conv_tol=1e-8` and GPU DF-J.
+
+**Figure:** [`reports/figures/2026-07-gpu-df-scf-convergence.png`](reports/figures/2026-07-gpu-df-scf-convergence.png) · report [`reports/2026-07-SCF_setup_breakdown.md`](reports/2026-07-SCF_setup_breakdown.md) §7c.
+
+---
+
 ## Reproduce (this machine)
 
 ```bash

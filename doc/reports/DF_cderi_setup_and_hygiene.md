@@ -253,7 +253,9 @@ From [`Accelerate_pySCF_SCF_setup_and_GTO_grid.md`](../tasks/Accelerate_pySCF_SC
 | DF `_cderi` build | production still CPU+upload (~2.2 s DF); **compact GPU prototype ~1.1 s** — kernels landed, harness open |
 | FDBM GTO ρ projection | separate — [`GTO_FDBM_grid_projection.md`](GTO_FDBM_grid_projection.md) |
 
-**E2E (2026-07-29, isolated, OMP=8):** screened A0 **8.85 s** → A1 screen/rmax **3.17 s** → A2 compact DF prototype **2.09 s**. Full part tables + CPU accuracy: [`2026-07-SCF_setup_breakdown.md`](2026-07-SCF_setup_breakdown.md). SCF cycle unchanged (~0.2 s/cyc).
+**E2E (2026-07-29, isolated, OMP=8):** screened A0 **8.85 s** → A1 screen/rmax **3.17 s** → A2 compact DF prototype **2.09 s**. Full part tables + CPU accuracy: [`2026-07-SCF_setup_breakdown.md`](2026-07-SCF_setup_breakdown.md).
+
+**GPU f32 DF-J SCF:** J rel ~5×10⁻⁶ but E offset ~8 mHa; `conv_tol≥1e-3` auto-raised by `apply_gpu_df_scf_tolerances`. Tight energy → CPU DF. Figure: [`figures/2026-07-gpu-df-scf-convergence.png`](figures/2026-07-gpu-df-scf-convergence.png). Constants: `pyscf/OpenCL/df_jk.py` `GPU_DF_*`.
 
 ---
 

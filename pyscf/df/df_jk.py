@@ -280,7 +280,19 @@ class _DFHF:
 def get_jk(dfobj, dm, hermi=0, with_j=True, with_k=True, direct_scf_tol=1e-13):
     assert (with_j or with_k)
     backend = getattr(dfobj, 'backend', 1)  # 1=CPU, 2=GPU, 3=both
+    if getattr(dfobj, '_df_build_mode', 'full') == 'compact_gpu' and (backend & 1):
+        raise RuntimeError(
+            "df build_mode='compact_gpu' is GPU-J only (no host `_cderi`). "
+            "Set with_df.backend=2, or use build_mode='full' for CPU/reference DF.")
     if backend & 2:
+        if not getattr(dfobj, '_gpu_df_j_warned', False):
+            from pyscf.OpenCL.df_jk import (GPU_DF_ENERGY_OFFSET_HA, GPU_DF_J_REL_VS_CPU,
+                                            GPU_DF_SCF_CONV_TOL, GPU_DF_DOC)
+            logger.warn(dfobj,
+                'GPU f32 DF-J active: E offset ~%.0f mHa vs CPU DF (J rel ~%.0e). '
+                'Use conv_tol>=%.0e for SCF; tight energy → with_df.backend=1. See %s',
+                GPU_DF_ENERGY_OFFSET_HA * 1e3, GPU_DF_J_REL_VS_CPU, GPU_DF_SCF_CONV_TOL, GPU_DF_DOC)
+            dfobj._gpu_df_j_warned = True
         from pyscf.OpenCL.df_jk import df_jk_gpu
         vj_gpu, vk_gpu = df_jk_gpu(dfobj, dm, hermi, with_j, with_k)
     if backend & 1:

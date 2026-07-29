@@ -1,7 +1,7 @@
 ---
 type: Report
 title: SCF setup breakdown — screen/rmax + compact GPU DF
-description: End-to-end PTCDA setup parts before/after; accuracy vs CPU DF; SCF cycle unchanged
+description: End-to-end setup parts before/after; GPU DF accuracy bounds; SCF convergence figure
 tags: [setup, df, cderi, screen, rmax, gpu, benchmark, PTCDA, accuracy]
 timestamp: 2026-07-29
 ---
@@ -22,9 +22,7 @@ On PTCDA / PBE / def2-SVP / `def2-universal-jfit` (RTX 3090, OMP=8), **end-to-en
 1. **XC setup:** vectorized grid screen (`fast`) + bbox Hermite `rmax` (~6.1 → 0.4 s).  
 2. **DF setup:** screened compact CPU FP64 int3c + GPU FP32 metric whitening (~2.2 → 1.1 s).  
 
-**SCF cycle post-setup was not changed** in this work — only Clock A (setup / geometry). Accuracy of the new compact GPU B matches the existing GPU f32 DF-J error vs a fully CPU DF reference (~1e-6 relative J; ΔEcoul ~mHa from f32).
-
-Compact DF path is a **measured low-level prototype** (not yet wired into `prepare_df_for_scf` / production profiles). Screen/rmax defaults are already production.
+**SCF cycle post-setup:** GPU f32 DF-J changes **cycle physics**, not just setup. See §7c.
 
 ---
 
@@ -33,10 +31,10 @@ Compact DF path is a **measured low-level prototype** (not yet wired into `prepa
 | Clock | Contents | Changed here? |
 |-------|----------|---------------|
 | **A Setup / geometry** | grids + XC plan (screen/rmax/Hermite) + DF `_cderi` / whitening + GPU upload | **yes** |
-| **B SCF cycle** | XC + J (+ DIIS/eig) | **no** |
-| **C Full job** | ≈ A + N×B | A only |
+| **B SCF cycle** | XC + J (+ DIIS/eig) | **yes** if GPU f32 DF-J |
+| **C Full job** | ≈ A + N×B | A + B |
 
-Protocol for tables below: **isolated subprocess per row** (avoids stacking multiple `_cderi` / GPU plans → OOM and inflated DF times). E2E = `grids + xc_setup + df_host + df_gpu` only — accuracy rebuilds excluded from timing.
+Protocol for setup tables: **isolated subprocess per row**. E2E = `grids + xc_setup + df_host + df_gpu` only.
 
 ---
 
@@ -139,9 +137,88 @@ Mode-split eigen FP64/FP32 did **not** help FP32 J. Coarse hybrid worth keeping:
 | Compact int3c C driver | `pyscf/lib/gto/fill_nr_3c.c` (`GTOnr3c_compact_drv`) | **landed** |
 | Python wrapper | `pyscf/gto/moleintor.py` (`getints3c_compact`) | **landed** |
 | GPU whitening + unpack | `pyscf/OpenCL/kernels.cl`, `df_jk.py` | **landed** |
-| Production DF harness | `prepare_df_for_scf` / `DFJKPlan` | **not wired** — still full CPU build + upload |
+| DF build switch | `prepare_df_for_scf(..., build_mode=)` / `PYSCF_DF_BUILD_MODE` | **production** — default **`full`** (reference); **`compact_gpu`** optional |
+| Profile | `fast_full_gpu` (`full`) · `fast_full_gpu_compact` | **production** |
 | Unit tests | `pyscf/df/test/test_incore.py` | compact + screening |
-| DF micro driver | `expamples_prokop/profile_df_setup_speedup.py` | DF-only |
+| Drivers | `profile_df_setup_speedup.py`, `profile_gpu_scf.py --mode gpu_full_compact` | |
+
+### Switch (reference preserved)
+
+```bash
+# Reference host `_cderi` (default)
+prepare_df_for_scf(mf, build_mode='full')          # or PYSCF_DF_BUILD_MODE=full
+apply_gpu_profile(mf, 'fast_full_gpu')
+
+# Compact GPU B (J-only; forces df_backend|=2)
+prepare_df_for_scf(mf, build_mode='compact_gpu')   # or PYSCF_DF_BUILD_MODE=compact_gpu
+apply_gpu_profile(mf, 'fast_full_gpu_compact')
+```
+
+---
+
+## 7b. Pentacene integration check (2026-07-29)
+
+System: pentacene / PBE / def2-SVP / `def2-universal-jfit`, OMP=8, RTX 3090.
+
+**J at CPU-converged DM** (vs CPU DF-J):
+
+| DF mode | DF setup [s] | J cycle [ms] | J max | J rel | ΔEcoul [Ha] | retain |
+|---------|-------------:|-------------:|------:|------:|------------:|--------|
+| `full` (GPU f32 B) | 1.13 | 27.4 | 1.9×10⁻⁴ | 4.8×10⁻⁶ | −8.4×10⁻³ | 100% |
+| `compact_gpu` | 0.62 | 19.6 | 3.3×10⁻⁴ | 5.0×10⁻⁶ | −6.1×10⁻³ | 73.4% (52598/71631) |
+
+Compact vs full GPU J: max 2.9×10⁻⁴, rel 3.3×10⁻⁶.
+
+**Warm-start SCF** (`dm0` = CPU converged; GPU XC + GPU DF vs CPU DF):
+
+| path | setup [s] | SCF [s] | cyc | conv | E [Ha] | dE vs CPU |
+|------|----------:|--------:|----:|------|-------:|----------:|
+| CPU reference | 0.93 | 44.07 | 14 | True | −845.0978230486 | 0 |
+| `fast_full_gpu` (`full`) | 1.95 | 12.41 | 30 | False† | −845.1062623662 | −8.4×10⁻³ |
+| `fast_full_gpu_compact` | 1.46 | 12.34 | 30 | False† | −845.1030760263 | −5.3×10⁻³ |
+| `production_otf_radial_vmat_splitk` + CPU DF | 1.87 | 4.27 | 8 | True | −845.0978441458 | −2.1×10⁻⁵ |
+
+† `fast_full_gpu` f32 DF-J energy sits ~mHa from CPU (matches ΔEcoul); SCF residual does not reach `conv_tol` in 30 cycles — pre-existing f32-J behavior, not introduced by compact. For tight energy use production XC + **CPU DF** (`build_mode=full`, `df_backend=1`).
+
+Cold `profile_gpu_scf` (no warm-start): CPU 14 cyc / 43 s; `gpu_full` / `gpu_full_compact` hit max_cycle=50 (same f32-J issue). Compact setup **1.44 s** vs full **2.11 s**; cycle J **~20 ms** vs **~27 ms**.
+
+---
+
+## 7c. GPU f32 DF accuracy envelope and SCF convergence
+
+**Authoritative constants:** `pyscf/OpenCL/df_jk.py` (`GPU_DF_*`). Auto-tolerance: `apply_gpu_df_scf_tolerances()` in `prepare_df_for_scf`.  
+**Figure:** [`figures/2026-07-gpu-df-scf-convergence.png`](figures/2026-07-gpu-df-scf-convergence.png) · driver `expamples_prokop/plot_gpu_df_scf_convergence.py`
+
+### Accuracy bounds (vs CPU DF reference, pentacene/def2-SVP)
+
+| quantity | bound / typical | notes |
+|----------|----------------:|-------|
+| J rel Frobenius | **~5×10⁻⁶** | excellent matrix parity |
+| J max abs | **~3×10⁻⁴** | |
+| ΔE_Coul (init-guess DM) | **≤ ~9×10⁻³ Ha** | compact slightly lower (~6×10⁻³) |
+| Converged E offset (GPU DF path) | **~6–9×10⁻³ Ha** | different potential — not DIIS noise |
+| SCF `conv_tol` (GPU DF) | **≥ 1×10⁻³ Ha** | auto-raised if tighter |
+| SCF `conv_tol_grad` (GPU DF) | **≥ 1×10⁻³** | ‖g‖ plateaus ~1.3×10⁻³ |
+
+Compact vs full GPU DF: **same error class**; compact does not add a separate failure mode.
+
+### SCF convergence (controlled isolation, `conv_tol=1e-8` for A/B)
+
+![SCF convergence: energy drift and gradient norm](figures/2026-07-gpu-df-scf-convergence.png)
+
+| case | XC | DF | cycles | conv @ 1e-8 | ‖g‖ end |
+|------|----|----|-------:|:-----------:|--------:|
+| **A** CPU | CPU | **14** | True | 4×10⁻⁶ |
+| **B** GPU | CPU | **29** | True | 6×10⁻⁶ |
+| **C** GPU | GPU f32 full | **40** | **False** | ~1.4×10⁻³ stuck |
+| **D** GPU | GPU f32 compact | **40** | **False** | ~1.5×10⁻³ stuck |
+
+**Read:** GPU DF-J (C/D) lands on a **different potential** (~8 mHa lower). The loop **oscillates** — not “more cycles to the same answer”. GPU XC + CPU DF (B) still converges (29 cyc, ΔE ≈ −0.02 mHa vs A).
+
+**Grad-tol sweep (`fast_full_gpu`, pentacene):** `conv_tol_grad` ∈ {1e-4, 5e-4, 1e-3, 2e-3} — **none converged** in 50 cycles; same E plateau (~−845.107 Ha full, ~−845.103 Ha compact). Loosening grad alone does not fix oscillation.
+
+**Production rule:** tight energy / AFM → `with_df.backend=1` (CPU DF), `build_mode='full'`.  
+**Fast path:** `fast_full_gpu*` uses `conv_tol=conv_tol_grad=1e-3`; `prepare_df_for_scf` warns and raises looser floors if you set tighter values.
 
 ---
 
@@ -156,10 +233,11 @@ Mode-split eigen FP64/FP32 did **not** help FP32 J. Coarse hybrid worth keeping:
 
 ## 9. Open / next
 
-1. Wire compact pair map + resident B into `prepare_df_for_scf` / a named GPU profile.  
-2. Double-buffer int3c ∥ upload/whiten (target DF ~0.5–0.6 s).  
-3. Converged SCF energy/force parity with production profile (beyond init-guess J).  
-4. P0 product: tip-freeze / geom amortize for CO z-scans (multiplies any single-geom win).
+1. ~~Wire compact pair map + resident B into `prepare_df_for_scf` / a named GPU profile.~~ **done** (`build_mode`, `fast_full_gpu_compact`).
+2. Double-buffer int3c ∥ upload/whiten (target DF ~0.5–0.6 s).
+3. Improve f32 GPU-DF SCF convergence (DIIS / mixed precision) — shared with `fast_full_gpu`, not compact-specific.
+4. P0 product: tip-freeze / geom amortize for CO z-scans.
+
 
 ---
 

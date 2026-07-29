@@ -120,7 +120,19 @@ B_f32 vs L⁻¹G_f64 (top pairs)    rel_frob 5.0e-5
 | A2 screened + compact GPU DF prototype | **2.09 s** | 1.10 | harness not wired |
 | Accuracy (compact vs CPU DF-J) | — | — | J rel ~3e-6; ΔEcoul ~7e-3 Ha (same class as full f32 GPU J) |
 
-SCF cycle unchanged. If double-buffered so CPU int3c overlaps cast/H2D/whiten, a realistic DF floor is ~0.5–0.6 s — not measured yet.
+SCF cycle: **GPU f32 DF-J does not converge at tight tolerances** — see report §7c + `GPU_DF_*` constants in `df_jk.py`. Production energy uses CPU DF.
+
+### GPU f32 DF accuracy envelope (pentacene, 2026-07-29)
+
+| quantity | bound |
+|----------|------:|
+| J rel vs CPU DF | ~5×10⁻⁶ |
+| E offset vs CPU DF | ~6–9×10⁻³ Ha |
+| min `conv_tol` / `conv_tol_grad` | **1×10⁻³** (auto-raised) |
+
+Figure: [`figures/2026-07-gpu-df-scf-convergence.png`](../reports/figures/2026-07-gpu-df-scf-convergence.png). Driver: `expamples_prokop/plot_gpu_df_scf_convergence.py`.
+
+If double-buffered so CPU int3c overlaps cast/H2D/whiten, a realistic DF floor is ~0.5–0.6 s — not measured yet.
 
 The compact integral speedup is only ~1.2–1.3× because discarded distant shell pairs are relatively cheap. Per-triplet screening at the strict `1e-14` threshold changes the FP64 j3c Frobenius norm by `4.5e-16` but adds no measurable speedup; it is retained for correctness and more aggressive validated cutoffs. Compaction's larger value is reducing Stage C, B storage, upload, and every J contraction by ~28%.
 
@@ -285,7 +297,8 @@ Fewer `naux` → less int3c + TRSM + RAM. Try weaker aux / tighter lin-dep for A
 - [ ] Integrate compact pair map, double-buffer pipeline, and resident B plan.
 - [ ] P1: avoid host output assignment/first-touch in strict path.
 - [ ] P0: geometry reuse / tip-freeze policy for z-scans.  
-- [ ] P1: end-to-end device-resident B profile + converged SCF parity.
+- [ ] P1: GPU f32 DF SCF — mixed-precision J or DIIS fix (oscillation at ‖g‖~1e-3; ~8 mHa offset)
+- [ ] P1: end-to-end device-resident B profile (setup win only until SCF fixed)
 - [ ] P1: strip-pipelined host int3c∥TRSM + optional f32 B.  
 - [ ] P2: GPU int3c / fused pipeline; smaller aux study.
 

@@ -25,7 +25,7 @@ Living guides (cookbooks, path docs) stay in [`../`](../). Kernel design rules: 
 - **rho_vmat_vxc_GPU_optimization.report.md** — master XC optimization arc (Parts 1–10)
 - **GTO_FDBM_grid_projection.md** — FDBM uniform-grid GTO ρ (tiled Hermite); multi-ζ vs split-ζ; GPU boxes; pentacene **~0.10 s vs 17.7 s** numint (~170×); not XC Becke ρ
 - **DF_cderi_setup_and_hygiene.md** — RI/`_cderi` build; `DF.storage` + `prepare_df_for_scf`; selective OMP (~5% vs OMP=4); amortize / GPU TRSM roadmap
-- **2026-07-SCF_setup_breakdown.md** — PTCDA e2e setup parts (screen/rmax + compact GPU DF); accuracy vs CPU DF; cycle unchanged
+- **2026-07-SCF_setup_breakdown.md** — PTCDA e2e setup; GPU DF accuracy bounds; SCF convergence figure `figures/2026-07-gpu-df-scf-convergence.png`
 
 ## Chronological passes
 
@@ -35,4 +35,4 @@ Living guides (cookbooks, path docs) stay in [`../`](../). Kernel design rules: 
 | 2026-07 | [2026-07-dimer-scan-xc-paths.md](2026-07-dimer-scan-xc-paths.md) | Dimer E(z): all GPU XC paths vs CPU |
 | 2026-07 | [GTO_FDBM_grid_projection.md](GTO_FDBM_grid_projection.md) | FDBM GTO ρ (not XC); Hermite tiled + GPU boxes; pentacene ~170× vs numint; multi≈split |
 | 2026-07 | [DF_cderi_setup_and_hygiene.md](DF_cderi_setup_and_hygiene.md) | DF `_cderi` setup: RI math, storage hygiene, OMP bump results, GPU TRSM roadmap |
-| 2026-07 | [2026-07-SCF_setup_breakdown.md](2026-07-SCF_setup_breakdown.md) | Setup A0→A2: 8.9→2.1 s; screen/rmax + compact DF; J parity vs CPU |
+| 2026-07 | [2026-07-SCF_setup_breakdown.md](2026-07-SCF_setup_breakdown.md) | Setup A0→A2: 8.9→2.1 s; GPU DF J parity; **f32 DF SCF ~8 mHa offset** + convergence figure |

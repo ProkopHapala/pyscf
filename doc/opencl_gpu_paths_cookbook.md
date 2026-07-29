@@ -151,7 +151,7 @@ Not a separate “path” — applies on top of any variant above.
 3. **Coalesced + Hermite AO:** χ[**iAO**, iG] matches vmat gather; prefer over row-major `tiled`.
 4. **Radial:** low memory ρ; pair with `ao_proj='hermite_gpu'` for vmat χ at setup.
 5. **Exact GTO χ:** `ao_proj='cpu'` only for **small** molecules (setup ∝ nao×ngrids on CPU).
-6. **GPU DF J + tight `conv_tol_grad=1e-5`:** often **fails to converge** — f32 XC gradient floor ~1e-4; use `fast_full_gpu` tolerances or CPU J.
+6. **GPU DF J + tight `conv_tol` / `conv_tol_grad`:** **fails** — f32 DF offset ~8 mHa; ‖g‖ plateaus ~1e-3. Use `fast_full_gpu` (`conv_tol=conv_tol_grad=1e-3`) or **CPU DF** (`with_df.backend=1`). See `doc/reports/2026-07-SCF_setup_breakdown.md` §7c.
 
 ---
 
@@ -171,7 +171,7 @@ Not a separate “path” — applies on top of any variant above.
 | `production_coalesced` | precomp | coalesced | auto | gpu | CPU | 1e-8 | 1e-5 | ~3e-6 | small/fixed geom |
 | `production_radial` | precomp | radial | hermite_gpu | gpu | CPU | 1e-8 | 1e-5 | ~3e-6 | low χ memory |
 | `production_gto_exact` | precomp | coalesced | **cpu** | gpu | CPU | 1e-8 | 1e-5 | ~2.6e-6 | small mols only |
-| **`fast_full_gpu`** | OTF | — | — | gpu | **GPU** | **1e-6** | **1e-4** | ~8e-6/veff | ~7e-5 Ha (~0.04 kcal/mol) |
+| **`fast_full_gpu`** | OTF | — | — | gpu | **GPU** | **1e-3** | **1e-3** | ~8e-6/veff | ~8 mHa offset vs CPU DF; not for tight energy |
 | `legacy_tiled_rowmajor` | precomp | tiled | auto | gpu | CPU | 1e-8 | 1e-5 | ~3e-6 | use coalesced instead |
 
 **Default:** `production_otf` (general). **Fastest XC per cycle (RTX 3090):** `production_radial_screened_splitk` — see `doc/reports/GPU_screened_splitk_2026-07-17.md` and `doc/reports/GPU_benchmark.md`.
@@ -208,7 +208,7 @@ mf.setup_gpu(xc_path='onthefly', xc_eval='gpu', vmat_mode='radial_precomp', vmat
 | Single-shot ‖vxc_gpu − vxc_cpu‖∞ | ~2.6–3.3×10⁻⁶ | ~8×10⁻⁶ |
 | SCF energy vs `cpu_reference` | ~10⁻⁶ Ha when converged | ~7×10⁻⁵ Ha |
 | SCF convergence @ default tol | yes | yes @ relaxed tol |
-| SCF @ conv_tol_grad=1e-5 + GPU J | yes (CPU J) | **no** (use 1e-4) |
+| SCF @ conv_tol=1e-8 + GPU J | yes (CPU J) | **no** — use CPU DF or conv_tol≥1e-3 |
 
 ---
 
@@ -257,7 +257,7 @@ mf.setup_gpu(xc_path='onthefly', xc_eval='gpu', vmat_mode='radial_precomp', vmat
 
 # Full GPU with relaxed SCF
 mf.with_df.backend = 2
-mf.conv_tol, mf.conv_tol_grad = 1e-6, 1e-4
+mf.conv_tol, mf.conv_tol_grad = 1e-3, 1e-3  # GPU DF floor; auto-raised if tighter
 mf.setup_gpu(profile='fast_full_gpu')
 ```
 
@@ -309,7 +309,7 @@ python3 -u expamples_prokop/profile_gpu_amdahl_strict.py --mols pentacene PTCDA 
 ## 8. Known limitations
 
 - `fused='gemm'` precomp path: possible OpenCL queue errors — avoid in production.
-- `gpu_full` + `conv_tol_grad=1e-5`: DIIS stuck at ‖g‖~1e-4 (f32 XC).
+- `gpu_full` + `conv_tol=1e-8`: GPU DF oscillates; ‖g‖ stuck ~1e-3 (~8 mHa energy offset). Plot: `expamples_prokop/plot_gpu_df_scf_convergence.py`.
 - `ao_proj='cpu'` on pentacene-scale χ: multi-GB upload; tests skip >4 GB.
 - Hermite ∇ρ pointwise error ~1e-4; PBE vxc integration still ~1e-6.
 - cProfile under-reports GPU time; use `plan.last_timing` (profile=True) or `_gpu_timing_acc`.

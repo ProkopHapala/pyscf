@@ -11,7 +11,7 @@ OpenCL GPU backend for DFT grid XC (ρ, PBE vxc, vmat) and density-fitting J/K. 
 - **ao_hermite.py** — GPU Hermite AO evaluator; `build_radial_on_grid_gpu` for hybrid/radial vmat
 - **hermite_spline.py** / **radial_hermite.py** — host radial table build; cubic/quintic, memory-equivalent `du`
 - **tile_config.py** — compile-time `NPTILE`, `NATILE`, `WGS_VMAT`; env overrides; **split-K profile may recompile with different WGS** (`_ensure_splitk_tile_config`)
-- **df_jk.py** — RI density-fitting J/K on GPU (separate from XC)
+- **df_jk.py** — RI density-fitting J/K on GPU; `build_mode=full|compact_gpu`; `GPU_DF_*` accuracy constants; `apply_gpu_df_scf_tolerances()` auto-raises conv_tol when f32 DF-J active
 - **grid_screen.py** — atom-tile screening from Hermite radial tails
 - **grid_gto.py** / **gto_grid.cl** — FDBM uniform-grid GTO ρ (tiled Hermite, multi-ζ + split-ζ, GPU box build); report `doc/reports/GTO_FDBM_grid_projection.md`; test `expamples_prokop/test_gto_grid_rho.py`
 - **LCAO_grid.cl** / **Grid_dftb.py** — DFTB STO projector reference (spammm `OpenCLBase`; not production in-fork)

@@ -42,6 +42,7 @@ Custom benchmarks and parity checks for the OpenCL XC/DF GPU path — not upstre
 - **profile_amdahl_budget.py** — setup vs cycle vs full-job budget; `--df-storage incore|outcore|auto` (default incore); see `doc/df_storage_and_benchmark_hygiene.md`
 - **profile_scf_cycle.py** — full SCF cycle breakdown (J + XC per iteration)
 - **profile_gpu_scf.py** — full SCF convergence profile, per-cycle vxc accuracy
+- **plot_gpu_df_scf_convergence.py** — GPU DF SCF isolation (CPU/GPU XC×DF); writes `doc/reports/figures/2026-07-gpu-df-scf-convergence.png`
 - **profile_gpu_amdahl_strict.py** — non-overlapping same-input CPU/GPU SCF-cycle Amdahl profile; validates manual `veff` against `mf.get_veff`
 - **plot_gpu_scf_amdahl.py** — plot prepared end-to-end and repeated-cycle SCF timing data from the acceptance run
 - **profile_dft.py** — CPU DFT bottleneck profiler (cProfile + PySCF timers)

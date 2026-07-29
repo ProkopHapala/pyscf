@@ -46,7 +46,8 @@ GPU offload of the RKS exchange–correlation grid integral (ρ projection → P
 | Quintic OTF ρ vs cubic OTF | shell-dependent; memory-equivalent du | `test_quintic_rho_otf.py` |
 | SCF energy convergence | matches CPU at conv_tol 1e-8 | `profile_gpu_scf.py`, `test_opencl_xc_scf.py` |
 | Hermite AO vs exact GTO | shell-dependent; see quintic report | `test_opencl_hermite_ao.py`, `hermite_radial_study.py` |
-| Compact GPU B vs CPU `L⁻¹G` (PTCDA) | B rel ~8e-5; J rel ~3e-6 vs CPU DF-J (same class as full f32 GPU J) | `doc/reports/2026-07-SCF_setup_breakdown.md`; `test_incore.py` compact |
+| Compact GPU B vs CPU `L⁻¹G` (PTCDA) | B rel ~8e-5; J rel ~5e-6 vs CPU DF-J | `doc/reports/2026-07-SCF_setup_breakdown.md` §7c; `test_incore.py` compact |
+| GPU f32 DF-J SCF (pentacene) | E offset ~8 mHa vs CPU; ‖g‖ plateaus ~1e-3; do not use conv_tol<1e-3 | `plot_gpu_df_scf_convergence.py`; `apply_gpu_df_scf_tolerances` |
 | Screen `fast` vs `ref` / `rmax` bbox vs exact | CSR parity + rmax Δ≪Å on PTCDA | `grid_screen.py`, setup task |
 
 ## Open Issues
@@ -61,7 +62,7 @@ GPU offload of the RKS exchange–correlation grid integral (ρ projection → P
 - K matrix on GPU via DF exists but PBE RKS production profile uses J only
 - `generate_pbe_cl.py` must be re-run when updating libxc PBE source
 - **DF `storage='auto'`** can silently spill `_cderi` to HDF5 when AO/GPU buffers compete for `max_memory` — always check `describe_cderi()` in large-mol benches (`doc/df_storage_and_benchmark_hygiene.md`)
-- **SCF setup e2e (PTCDA screened):** A0 **8.85 s** → A1 screen/rmax **3.17 s** → A2 compact GPU DF prototype **2.09 s** (`doc/reports/2026-07-SCF_setup_breakdown.md`). Production profiles still use A1 DF (CPU build+upload). Next: wire resident compact B; double-buffer; geom amortize — task `doc/tasks/Accelerate_DF_cderi_setup.md`
+- **SCF setup e2e (PTCDA screened):** A0 **8.85 s** → A1 **3.17 s** → A2 **2.09 s** — [`doc/reports/2026-07-SCF_setup_breakdown.md`](reports/2026-07-SCF_setup_breakdown.md). **GPU f32 DF-J:** J rel ~5e-6 but E offset ~8 mHa; `conv_tol≥1e-3` required; SCF oscillates if tighter — figure `doc/reports/figures/2026-07-gpu-df-scf-convergence.png`. Production: CPU DF (`with_df.backend=1`).
 - Selective OMP bump during `df.build` is only ~5% vs ambient OMP=4 (**unsatisfactory** as sole fix) — `doc/reports/DF_cderi_setup_and_hygiene.md`
 - **AO modes:** `ao_mode='cache'` (full χ) or `'stream'` (`stream_grid.c`, no full χ; GGA local OK) via `prepare_smalldft_for_scf`
 - **`get_veff` overlap:** GPU XC ∥ CPU DF-J when `overlap_j_xc=True` (`pyscf/dft/rks.py`); NVIDIA OpenCL + host f64 J

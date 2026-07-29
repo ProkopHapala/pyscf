@@ -600,6 +600,91 @@ def getints3c(intor_name, atm, bas, env, shls_slice=None, comp=1,
         mat = mat[0]
     return mat
 
+def getints3c_compact(intor_name, atm, bas, env, shl_pairs, shls_slice=None,
+                      comp=1, ao_loc=None, cintopt=None, out=None,
+                      pair_q_cond=None, aux_q_cond=None, cutoff=0.):
+    '''Evaluate real 3-center integrals for selected lower shell pairs.
+
+    The output is C-contiguous ``(naok, npair_ao)`` for ``comp=1``.  AO-pair
+    blocks follow ``shl_pairs`` order; off-diagonal blocks use i-major/j-minor
+    order and diagonal blocks contain their lower triangles.  Optional
+    ``pair_q_cond`` and ``aux_q_cond`` skip shell triples whose Schwarz product
+    does not exceed ``cutoff``.
+    '''
+    if 'spinor' in intor_name:
+        raise NotImplementedError('compact spinor int3c integrals')
+    atm = numpy.asarray(atm, dtype=numpy.int32, order='C')
+    bas = numpy.asarray(bas, dtype=numpy.int32, order='C')
+    env = numpy.asarray(env, dtype=numpy.double, order='C')
+    shl_pairs = numpy.asarray(shl_pairs, dtype=numpy.int32, order='C')
+    if shl_pairs.ndim != 2 or shl_pairs.shape[1] != 2:
+        raise ValueError('shl_pairs must have shape (npairs,2)')
+    natm = atm.shape[0]
+    nbas = bas.shape[0]
+    if shls_slice is None:
+        shls_slice = (0, nbas, 0, nbas, 0, nbas)
+    i0, i1, j0, j1, k0, k1 = shls_slice[:6]
+    if (i1 > nbas or j1 > nbas or k1 > nbas):
+        raise ValueError('shell slice exceeds basis')
+    if ao_loc is None:
+        ao_loc = make_loc(bas, intor_name)
+    ao_loc = numpy.asarray(ao_loc, dtype=numpy.int32, order='C')
+
+    if len(shl_pairs):
+        ish = shl_pairs[:,0]
+        jsh = shl_pairs[:,1]
+        if (numpy.any(ish < i0) or numpy.any(ish >= i1) or
+            numpy.any(jsh < j0) or numpy.any(jsh >= j1) or
+            numpy.any(ish < jsh)):
+            raise ValueError('shl_pairs must be lower-triangular and inside shell slices')
+        if len(numpy.unique(shl_pairs, axis=0)) != len(shl_pairs):
+            raise ValueError('shl_pairs must be unique')
+        di = ao_loc[ish+1] - ao_loc[ish]
+        dj = ao_loc[jsh+1] - ao_loc[jsh]
+        counts = numpy.where(ish == jsh, di*(di+1)//2, di*dj)
+        pair_loc = numpy.empty(len(shl_pairs)+1, dtype=numpy.int64)
+        pair_loc[0] = 0
+        numpy.cumsum(counts, out=pair_loc[1:])
+    else:
+        pair_loc = numpy.zeros(1, dtype=numpy.int64)
+
+    naok = int(ao_loc[k1] - ao_loc[k0])
+    shape = (comp, naok, int(pair_loc[-1]))
+    mat = numpy.ndarray(shape, numpy.double, out, order='C')
+    if mat.size:
+        if (pair_q_cond is None) != (aux_q_cond is None):
+            raise ValueError('pair_q_cond and aux_q_cond must be provided together')
+        if pair_q_cond is None:
+            pair_q_ptr = aux_q_ptr = ctypes.c_void_p()
+        else:
+            pair_q_cond = numpy.asarray(pair_q_cond, dtype=numpy.double, order='C')
+            aux_q_cond = numpy.asarray(aux_q_cond, dtype=numpy.double, order='C')
+            if pair_q_cond.shape != (len(shl_pairs),):
+                raise ValueError('pair_q_cond length must match shl_pairs')
+            if aux_q_cond.shape != (k1-k0,):
+                raise ValueError('aux_q_cond length must match auxiliary shell slice')
+            pair_q_ptr = pair_q_cond.ctypes.data_as(ctypes.c_void_p)
+            aux_q_ptr = aux_q_cond.ctypes.data_as(ctypes.c_void_p)
+        if cintopt is None:
+            if '3c2e' in intor_name:
+                cintopt = make_cintopt(atm, bas[:max(i1, j1)], env, intor_name)
+            else:
+                cintopt = make_cintopt(atm, bas, env, intor_name)
+        drv = libcgto.GTOnr3c_compact_drv
+        drv(getattr(libcgto, intor_name),
+            mat.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(comp),
+            shl_pairs.ctypes.data_as(ctypes.c_void_p),
+            pair_loc.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(len(shl_pairs)),
+            pair_q_ptr, aux_q_ptr, ctypes.c_double(cutoff),
+            (ctypes.c_int*6)(*shls_slice[:6]),
+            ao_loc.ctypes.data_as(ctypes.c_void_p), cintopt,
+            atm.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(natm),
+            bas.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(nbas),
+            env.ctypes.data_as(ctypes.c_void_p))
+    if comp == 1:
+        mat = mat[0]
+    return mat
+
 def getints4c(intor_name, atm, bas, env, shls_slice=None, comp=1,
               aosym='s1', ao_loc=None, cintopt=None, out=None):
     aosym = _stand_sym_code(aosym)

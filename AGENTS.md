@@ -28,11 +28,11 @@ We develop rigorous scientific software where debuggability, physical consistenc
 - Custom examples/tests go in `expamples_prokop/` (not `examples/` which is upstream)
 - Notes and profiling results go in `doc/`
 - **GPU path cookbook:** `doc/opencl_gpu_paths_cookbook.md` · profiles `pyscf/OpenCL/gpu_profiles.py`
-- **GPU benchmarks / lessons:** `doc/GPU_benchmark.md` · `doc/GPU_optimixation_experience.md`
+- **GPU benchmarks / lessons:** `doc/reports/GPU_benchmark.md` · `doc/reports/GPU_optimixation_experience.md`
 - **Best per-cycle GPU XC (small mol, benzene-tuned):** `production_otf_radial_vmat_splitk` — OTF ρ + split-K radial vmat (~12 ms gpu CL vs ~21 ms hybrid); stage driver `expamples_prokop/profile_xc_stages_benzene.py`
-- **CPU smallDFT path:** `doc/smallDFT_cpu_path.md` · experience `doc/CPU_optimixation_experience.md` · benchmarks `doc/CPU_benchmark.md`
+- **CPU smallDFT path:** `doc/smallDFT_cpu_path.md` · experience `doc/reports/CPU_optimixation_experience.md` · benchmarks `doc/reports/CPU_benchmark.md`
 - Profiling scripts: `expamples_prokop/profile_dft.py` (CPU baseline), `expamples_prokop/profile_scf_cycle.py` (one SCF cycle, init vs cycle), `expamples_prokop/profile_xc_stages_benzene.py` (XC stage wall+CL), `expamples_prokop/sweep_splitk_tiles.py` (`--neighbor` tile tune), `expamples_prokop/test_small_dft.py` (parity + ρ/vmat scaling)
-- **Dimer scan benchmarks:** `doc/dimer_scan_benchmarks.md` · driver `expamples_prokop/profile_dimer_scan.py` (`--n0` = first atom of fragment 2)
+- **Dimer scan benchmarks:** `doc/reports/dimer_scan_benchmarks.md` · driver `expamples_prokop/profile_dimer_scan.py` (`--n0` = first atom of fragment 2)
 
 ## CPU smallDFT (grid-parallel XC)
 

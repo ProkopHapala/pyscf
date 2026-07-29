@@ -142,7 +142,7 @@ from pyscf.smallDFT import profile_xc_bottleneck, profile_compare
 profile_xc_bottleneck('benzene', nthreads=8)  # ρ / libxc / vmat breakdown
 ```
 
-Benchmark tables: `/home/prokop/git/pyscf/doc/CPU_benchmark.md` (includes one-SCF-cycle Amdahl profile)
+Benchmark tables: `/home/prokop/git/pyscf/doc/reports/CPU_benchmark.md` (includes one-SCF-cycle Amdahl profile)
 
 ## Design decisions
 
@@ -190,8 +190,8 @@ Blocked fill of the cache cannot match ref’s discard pass: materializing χ al
 
 ## Related docs
 
-- Lessons learned: `/home/prokop/git/pyscf/doc/CPU_optimixation_experience.md` — strategies, caveats, false premises, generalization
-- Plan / analysis chat: `/home/prokop/git/pyscf/doc/CPU_small_DFT.chat.md`
-- Benchmarks: `/home/prokop/git/pyscf/doc/CPU_benchmark.md`
+- Lessons learned: `/home/prokop/git/pyscf/doc/reports/CPU_optimixation_experience.md` — strategies, caveats, false premises, generalization
+- Plan / analysis chat: `/home/prokop/git/pyscf/doc/chats/CPU_small_DFT.chat.md`
+- Benchmarks: `/home/prokop/git/pyscf/doc/reports/CPU_benchmark.md`
 - OpenCL analogue: `/home/prokop/git/pyscf/doc/OpenCL_rho_vmat_how_it_works.md`
 - Topical audit: `/home/prokop/git/pyscf/doc/topical_audit.md` (CPU smallDFT section)

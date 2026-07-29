@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 '''Compare multi-ζ vs split-ζ GTO density projection vs numint reference.
 
-Report: doc/GTO_FDBM_grid_projection.md
+Report: doc/reports/GTO_FDBM_grid_projection.md
 Plots: debug/gto_grid_rho/
 
 Usage:

@@ -4,7 +4,7 @@
 
 **Python profiles:** `pyscf/OpenCL/gpu_profiles.py` — `GPU_PROFILES`, `apply_gpu_profile(mf, name)`.
 
-**Long-form benchmarks:** `doc/rho_vmat_vxc_GPU_optimization.report.md` (Parts 6–10).
+**Long-form benchmarks:** `doc/reports/rho_vmat_vxc_GPU_optimization.report.md` (Parts 6–10).
 
 ---
 
@@ -123,7 +123,7 @@ PBE RKS uses **J only** (K not needed for closed-shell).
 
 Not a separate “path” — applies on top of any variant above.
 
-**Tile tuning (split-K):** prefer `expamples_prokop/sweep_splitk_tiles.py --neighbor` (1-neighborhood coordinate descent on power-of-2 lattice). Legacy brute-force: `sweep_opencl_tiles.py`. See `doc/GPU_optimixation_experience.md` § sweep methodology.
+**Tile tuning (split-K):** prefer `expamples_prokop/sweep_splitk_tiles.py --neighbor` (1-neighborhood coordinate descent on power-of-2 lattice). Legacy brute-force: `sweep_opencl_tiles.py`. See `doc/reports/GPU_optimixation_experience.md` § sweep methodology.
 
 **Profile-specific WGS:** `production_otf_radial_vmat_splitk` recompiles with `WGS_VMAT=128` via `_ensure_splitk_tile_config()` — do not set global `OPENCL_WGS_VMAT=128` (regresses OTF tiled vmat).
 
@@ -174,7 +174,7 @@ Not a separate “path” — applies on top of any variant above.
 | **`fast_full_gpu`** | OTF | — | — | gpu | **GPU** | **1e-6** | **1e-4** | ~8e-6/veff | ~7e-5 Ha (~0.04 kcal/mol) |
 | `legacy_tiled_rowmajor` | precomp | tiled | auto | gpu | CPU | 1e-8 | 1e-5 | ~3e-6 | use coalesced instead |
 
-**Default:** `production_otf` (general). **Fastest XC per cycle (RTX 3090):** `production_radial_screened_splitk` — see `doc/GPU_screened_splitk_2026-07-17.md` and `doc/GPU_benchmark.md`.
+**Default:** `production_otf` (general). **Fastest XC per cycle (RTX 3090):** `production_radial_screened_splitk` — see `doc/reports/GPU_screened_splitk_2026-07-17.md` and `doc/reports/GPU_benchmark.md`.
 
 ### Hybrid OTF ρ + radial vmat
 
@@ -271,7 +271,7 @@ _, _, vxc = plan.nr_rks_hermite_onthefly(dm, profile=True)
 print(plan.last_timing)  # gpu_rho, gpu_rho_cl, gpu_vmat, gpu_vmat_cl, gpu_total_cl, ...
 ```
 
-Benzene benchmark table: `expamples_prokop/profile_xc_stages_benzene.py` → `doc/GPU_benchmark.md`.
+Benzene benchmark table: `expamples_prokop/profile_xc_stages_benzene.py` → `doc/reports/GPU_benchmark.md`.
 
 SCF-accumulated timers (coarser):
 
@@ -318,7 +318,7 @@ python3 -u expamples_prokop/profile_gpu_amdahl_strict.py --mols pentacene PTCDA 
 
 ## 9. Quick reference — path labels in reports
 
-See **Path naming glossary** in `doc/rho_vmat_vxc_GPU_optimization.report.md` § intro table.
+See **Path naming glossary** in `doc/reports/rho_vmat_vxc_GPU_optimization.report.md` § intro table.
 
 | Report label | Profile equivalent |
 |--------------|-------------------|

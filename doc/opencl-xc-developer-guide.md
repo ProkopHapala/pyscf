@@ -617,7 +617,7 @@ or downloaded as a scalar sum. Expected savings: ~0.013s (benzene), ~0.05s (PTCD
 | `pyscf/dft/rks.py` | `RKS.get_veff` — SCF integration, calls GPU plan |
 | `pyscf/dft/numint.py` | CPU reference `nr_rks`, `eval_xc_eff`, `block_loop` |
 | `pyscf/dft/libxc.py` | libxc interface (CPU XC functional evaluation) |
-| `doc/vmat_optimization_report.md` | vmat kernel optimization history (abTile → local cache) |
+| `doc/reports/rho_vmat_vxc_GPU_optimization.report.md` | vmat kernel optimization history (abTile → local cache; Part 1) |
 | `expamples_prokop/test_opencl.py` | Quick parity test (XC + DF J/K) |
 | `expamples_prokop/test_opencl_hermite_ao.py` | AO Hermite interpolation accuracy test |
 | `expamples_prokop/test_opencl_xc_hermite_ao.py` | XC with Hermite AO (full-grid GEMM path) |

@@ -263,7 +263,7 @@ Useful metrics: IPC, L1/L2/L3 miss rate, TLB misses, effective memory bandwidth,
 
 ## Repo-specific: PySCF CPU smallDFT (grid XC arc)
 
-Validated on benzene PBE 6-31g (`nao=66`, `ngrids≈144k`). Full numbers: `doc/CPU_benchmark.md`; distilled lessons: `doc/CPU_optimixation_experience.md`.
+Validated on benzene PBE 6-31g (`nao=66`, `ngrids≈144k`). Full numbers: `doc/reports/CPU_benchmark.md`; distilled lessons: `doc/reports/CPU_optimixation_experience.md`.
 
 ### Problem shape
 

@@ -163,7 +163,7 @@ These are XC-pipeline results; the complete one-iteration SCF result is
 reported below, including CPU and GPU DF-J timing.
 
 Historical results already documented in
-`doc/GPU_benchmark.md` and `doc/dimer_scan_benchmarks.md` include the
+`doc/reports/GPU_benchmark.md` and `doc/reports/dimer_scan_benchmarks.md` include the
 `production_otf_radial_vmat_splitk` profile as the best reported benzene XC
 path and successful H₂O/formic dimer scan comparisons for most GPU paths.
 Those results also identify the unresolved `gpu_gto` H₂O deviation and the

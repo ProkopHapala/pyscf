@@ -43,7 +43,7 @@ Analysis follows the workflow in `gpu-optimize/SKILL.md` and `Optimization_guide
 
 ## Current bottleneck classification (benzene, RTX 3090)
 
-From `doc/GPU_benchmark.md` (event profiling validated):
+From `doc/reports/GPU_benchmark.md` (event profiling validated):
 
 | Stage | OTF cubic | Hybrid (OTF ρ + rad vmat) |
 |-------|----------:|----------------------------:|

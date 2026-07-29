@@ -8,7 +8,7 @@
 
 ## Problem
 
-After the vmat abTile fix ([`vmat_optimization_report.md`](../vmat_optimization_report.md)), rho dominated total time but had separate issues:
+After the vmat abTile fix ([`rho_vmat_vxc_GPU_optimization.report.md`](rho_vmat_vxc_GPU_optimization.report.md) Part 1), rho dominated total time but had separate issues:
 
 1. **`iTile` on `group_id(1)`** — each workgroup wrote partial `rho[iTile, g]`; reduction over i-atoms across tiles was done on the **CPU** (`reshape().sum(axis=0)`).
 2. **Per-SCF allocation** — `cl.Buffer` / kernel setup inside the hot path.

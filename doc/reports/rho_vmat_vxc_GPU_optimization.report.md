@@ -57,7 +57,7 @@ For benzene: `3*3*57 = 513` workgroups, each looping over `143560/16 = 8973` gri
 
 ### Solution
 
-Replaced the abTile design with a local AO cache + private accumulator design (from `doc/ToOpenCL.chat.md`):
+Replaced the abTile design with a local AO cache + private accumulator design (from `doc/chats/ToOpenCL.chat.md`):
 
 ```
 workgroup = one (iTile, jTile) atom-pair tile
@@ -262,11 +262,11 @@ Still far from 10–100× vs CPU: tiled kernels do dense `natoms²` atom-pair wo
 
 | Topic | File |
 |-------|------|
-| rho `iTile` inner loop, pre-SCF setup | [opencl-xc-reports/2026-03-rho-itile-host-setup.md](opencl-xc-reports/2026-03-rho-itile-host-setup.md) |
-| Coalesced / radial precomp layout spec | [opencl_rho_precomp_layout.md](opencl_rho_precomp_layout.md) |
-| XC architecture overview | [opencl_xc_architecture.md](opencl_xc_architecture.md) |
-| Report index | [opencl-xc-reports/README.md](opencl-xc-reports/README.md) |
-| Kernel guidelines | [opencl-kernel-cookbook.md](opencl-kernel-cookbook.md) |
+| rho `iTile` inner loop, pre-SCF setup | [2026-03-rho-itile-host-setup.md](2026-03-rho-itile-host-setup.md) |
+| Coalesced / radial precomp layout spec | [opencl_rho_precomp_layout.md](../opencl_rho_precomp_layout.md) |
+| XC architecture overview | [opencl_xc_architecture.md](../opencl_xc_architecture.md) |
+| Report index | [README.md](README.md) |
+| Kernel guidelines | [opencl-kernel-cookbook.md](../opencl-kernel-cookbook.md) |
 
 ---
 

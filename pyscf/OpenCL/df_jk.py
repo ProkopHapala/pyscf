@@ -6,6 +6,32 @@ from . import get_ctx, get_queue, get_prg, round_up
 from .xc_grid import matmul_gpu, matmul_gpu_buf, _knl
 
 TILE = 32
+DF_GEMM_TM = 64
+DF_GEMM_TN = 64
+DF_GEMM_WGX = 32
+DF_GEMM_WGY = 8
+
+def df_whiten_f32_gpu_buf(buf_q, buf_j3c, buf_cderi, nmode, npair, naux,
+                          cderi_ld=None, cderi_col0=0):
+    '''Apply an FP32 metric transform to compact int3c on device.
+
+    ``Q[nmode,naux] @ j3c[naux,npair] -> cderi[nmode,npair]``.
+    Metric decomposition and sensitive low modes remain host responsibilities.
+    '''
+    if cderi_ld is None:
+        cderi_ld = npair
+    if cderi_col0 < 0 or cderi_col0 + npair > cderi_ld:
+        raise ValueError('cderi panel exceeds output leading dimension')
+    if nmode == 0 or npair == 0:
+        return buf_cderi
+    gx = ((int(npair) + DF_GEMM_TN - 1) // DF_GEMM_TN) * DF_GEMM_WGX
+    gy = ((int(nmode) + DF_GEMM_TM - 1) // DF_GEMM_TM) * DF_GEMM_WGY
+    _knl(get_prg(), 'df_whiten_f32')(
+        get_queue(), (gx, gy), (DF_GEMM_WGX, DF_GEMM_WGY),
+        buf_q, buf_j3c, buf_cderi,
+        np.int32(nmode), np.int32(npair), np.int32(naux),
+        np.int32(cderi_ld), np.int32(cderi_col0))
+    return buf_cderi
 
 class DFJKPlan:
     def __init__(self, dfobj, nao):
@@ -197,3 +223,11 @@ def _unpack_tril_batched_to_buf_gpu(prg, queue, ctx, bufTril, bufFull, nbatch, n
         np.int32(nbatch), np.int32(nao), np.int32(nao_pair)
     )
     return bufFull
+
+def _unpack_tril_compact_batched_to_buf_gpu(prg, queue, buf_compact, buf_lookup,
+                                             buf_full, nbatch, nao, ncompact):
+    _knl(prg, 'unpack_tril_compact_batched')(
+        queue, (round_up(nao, TILE), round_up(nao, TILE), nbatch), (TILE, TILE, 1),
+        buf_compact, buf_lookup, buf_full,
+        np.int32(nbatch), np.int32(nao), np.int32(ncompact))
+    return buf_full

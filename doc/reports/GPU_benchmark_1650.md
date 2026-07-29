@@ -7,7 +7,7 @@ timestamp: 2026-07-17
 last_updated: 2026-07-17
 ---
 
-Laptop host (not the RTX 3090 machine in `doc/GPU_benchmark.md`). Goal: see whether tile / profile choice can make GPU XC competitive with CPU `smallDFT` on this hardware.
+Laptop host (not the RTX 3090 machine in `doc/reports/GPU_benchmark.md`). Goal: see whether tile / profile choice can make GPU XC competitive with CPU `smallDFT` on this hardware.
 
 All tables below are **self-contained** (no external CSV required).
 
@@ -297,14 +297,14 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 PYTHONPATH=/home/prokop/git/pyscf \
 3. **Profile choice ≠ 3090:** prefer **OTF**; split-K is not automatically fastest.
 4. **Amdahl:** PTCDA GPU OTF XC ~2–2.8 s vs CPU smallDFT cache ~0.9 s; screened radial XC ~1.07 s (closer, still slightly behind CPU cache).
 5. **Screened radial:** new kernels `rho_gga_radial_screened` + `vmat_gga_radial_screened_pair` via profile `production_radial_screened` — best GPU path on PTCDA/1650 so far.
-6. **Machine split:** `doc/GPU_benchmark.md` = RTX 3090 / 32 GiB; **this file** = GTX 1650 / 16 GiB.
+6. **Machine split:** `doc/reports/GPU_benchmark.md` = RTX 3090 / 32 GiB; **this file** = GTX 1650 / 16 GiB.
 
 ---
 
 ## Related
 
-- **Session lessons / outlook (2026-07-17):** `doc/GPU_1650_lessons_2026-07-17.md`
-- 3090 report: `doc/GPU_benchmark.md`
-- 3090 experience arc: `doc/GPU_optimixation_experience.md`
-- CPU Amdahl / DF hygiene: `doc/CPU_benchmark.md`, `doc/df_storage_and_benchmark_hygiene.md`
+- **Session lessons / outlook (2026-07-17):** `doc/reports/GPU_1650_lessons_2026-07-17.md`
+- 3090 report: `doc/reports/GPU_benchmark.md`
+- 3090 experience arc: `doc/reports/GPU_optimixation_experience.md`
+- CPU Amdahl / DF hygiene: `doc/reports/CPU_benchmark.md`, `doc/df_storage_and_benchmark_hygiene.md`
 - Profiles / knobs: `doc/opencl_gpu_paths_cookbook.md`

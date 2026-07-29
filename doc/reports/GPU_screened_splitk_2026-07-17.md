@@ -7,7 +7,7 @@ timestamp: 2026-07-17
 last_updated: 2026-07-17
 ---
 
-Session on the **RTX 3090** host (not the GTX 1650 laptop). Raw 3090 benchmarks: [`doc/GPU_benchmark.md`](GPU_benchmark.md). 1650 lessons: [`doc/GPU_1650_lessons_2026-07-17.md`](GPU_1650_lessons_2026-07-17.md). Optimization arc: [`doc/GPU_optimixation_experience.md`](GPU_optimixation_experience.md). Cookbook: [`doc/opencl_gpu_paths_cookbook.md`](opencl_gpu_paths_cookbook.md).
+Session on the **RTX 3090** host (not the GTX 1650 laptop). Raw 3090 benchmarks: [`doc/reports/GPU_benchmark.md`](GPU_benchmark.md). 1650 lessons: [`doc/reports/GPU_1650_lessons_2026-07-17.md`](GPU_1650_lessons_2026-07-17.md). Optimization arc: [`doc/reports/GPU_optimixation_experience.md`](GPU_optimixation_experience.md). Cookbook: [`doc/opencl_gpu_paths_cookbook.md`](../opencl_gpu_paths_cookbook.md).
 
 **Question of the day:** the screened radial kernels (developed for GTX 1650) already beat OTF on PTCDA — can split-K + dead-code removal push the 3090 further?
 
@@ -26,7 +26,7 @@ Session on the **RTX 3090** host (not the GTX 1650 laptop). Raw 3090 benchmarks:
 
 ## Hardware context
 
-Same machine as prior 3090 benchmarks. See [`doc/GPU_benchmark.md`](GPU_benchmark.md) § Test machine.
+Same machine as prior 3090 benchmarks. See [`doc/reports/GPU_benchmark.md`](GPU_benchmark.md) § Test machine.
 
 | Item | Value |
 |------|-------|
@@ -273,8 +273,8 @@ Profile updated to `splits=16, WGS=64` as a compromise — PTCDA-optimal, and st
 ### Files modified
 - `@/home/prokop/git/pyscf/expamples_prokop/sweep_screened_splitk.py` — new sweep script
 - `@/home/prokop/git/pyscf/pyscf/OpenCL/gpu_profiles.py` — `splitk_wgs` per-profile support; profile updated to splits=16, WGS=64
-- `@/home/prokop/git/pyscf/doc/GPU_screened_splitk_2026-07-17.md` — tile sweep section added, numbers updated
-- `@/home/prokop/git/pyscf/doc/topical_audit.md`, `@/home/prokop/git/pyscf/doc/GPU_optimixation_experience.md`, `@/home/prokop/git/pyscf/doc/opencl_gpu_paths_cookbook.md` — updated with final numbers
+- `@/home/prokop/git/pyscf/doc/reports/GPU_screened_splitk_2026-07-17.md` — tile sweep section added, numbers updated
+- `@/home/prokop/git/pyscf/doc/topical_audit.md`, `@/home/prokop/git/pyscf/doc/reports/GPU_optimixation_experience.md`, `@/home/prokop/git/pyscf/doc/opencl_gpu_paths_cookbook.md` — updated with final numbers
 
 ---
 

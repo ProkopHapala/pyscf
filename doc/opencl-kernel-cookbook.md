@@ -248,5 +248,5 @@ Tuning order: **`NPTILE`** (vmat inner iterations, local AO size) → **`NATILE`
 - Kernels: `pyscf/OpenCL/kernels.cl` (`rho_*_tiled`, `vmat_*_tiled`)
 - Host: `pyscf/OpenCL/xc_grid.py` (`setup_onthefly`, `nr_rks_hermite_onthefly`)
 - Test: `expamples_prokop/test_opencl_xc_onthefly.py` (benzene, harness vs kernel timing)
-- Design notes: `doc/ToOpenCL.chat.md`
-- Optimization reports: `doc/opencl-xc-reports/README.md` (append-only; do not rewrite older reports)
+- Design notes: `doc/chats/ToOpenCL.chat.md`
+- Optimization reports: `doc/reports/README.md` (append-only; do not rewrite older reports)

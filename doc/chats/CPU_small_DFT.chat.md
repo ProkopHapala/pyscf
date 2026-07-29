@@ -611,7 +611,7 @@ The next concrete implementation I’d do is the stride-1 rewrite of `SMALL_rho_
 
 ## Test machine (benchmark host)
 
-Recorded **2026-07-08** on host `GTX3090`. All CPU smallDFT timings in this thread and in `doc/CPU_benchmark.md` were measured on this system unless noted.
+Recorded **2026-07-08** on host `GTX3090`. All CPU smallDFT timings in this thread and in `doc/reports/CPU_benchmark.md` were measured on this system unless noted.
 
 ### Host OS
 
@@ -674,7 +674,7 @@ Not a bottleneck for in-memory grid XC; relevant only for build I/O and large re
 
 ### GPU on same host (context only)
 
-OpenCL benchmarks on this machine use **NVIDIA GeForce RTX 3090** (24 GB, 82 CUs). See `doc/GPU_benchmark.md` § Test machine for full GPU stack. CPU smallDFT work does not use the GPU.
+OpenCL benchmarks on this machine use **NVIDIA GeForce RTX 3090** (24 GB, 82 CUs). See `doc/reports/GPU_benchmark.md` § Test machine for full GPU stack. CPU smallDFT work does not use the GPU.
 
 ### Reproduce machine query
 

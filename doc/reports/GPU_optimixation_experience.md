@@ -6,7 +6,7 @@ tags: [opencl, dft, xc, gpu, optimization, profiling, lessons]
 timestamp: 2026-07-08
 ---
 
-Distilled from the benzene XC optimization arc (OTF → hybrid radial vmat → split-K → tile sweep). Numbers and tables: [`doc/GPU_benchmark.md`](/home/prokop/git/pyscf/doc/GPU_benchmark.md). Kernel analysis: [`doc/GPU_smallDFT_optimization.chat.md`](/home/prokop/git/pyscf/doc/GPU_smallDFT_optimization.chat.md). Workflow: [`.cursor/skills/gpu-optimize/SKILL.md`](/home/prokop/git/pyscf/.cursor/skills/gpu-optimize/SKILL.md).
+Distilled from the benzene XC optimization arc (OTF → hybrid radial vmat → split-K → tile sweep). Numbers and tables: [`doc/reports/GPU_benchmark.md`](/home/prokop/git/pyscf/doc/reports/GPU_benchmark.md). Kernel analysis: [`doc/chats/GPU_smallDFT_optimization.chat.md`](/home/prokop/git/pyscf/doc/chats/GPU_smallDFT_optimization.chat.md). Workflow: [`.cursor/skills/gpu-optimize/SKILL.md`](/home/prokop/git/pyscf/.cursor/skills/gpu-optimize/SKILL.md).
 
 **Problem class:** grid integration over AO basis — per SCF cycle compute ρ, XC potential, and vmat on ~10⁵ grid points × ~10² AOs × few atoms. Same structural pattern as many PDE/stencil codes: **outer parallelism choice** dominates GPU saturation on small systems.
 
@@ -22,7 +22,7 @@ Distilled from the benzene XC optimization arc (OTF → hybrid radial vmat → s
 | Split-K radial vmat + tile tune | ~14 ms | **shard serial dimension + 1-neighborhood sweep** |
 | Screened radial + split-K + zeroing removal | ~8 ms | **screening + split-K on CSR gTile list + dead-write elimination + tile sweep (NPTILE=128, WGS=128, splits=16)** |
 
-vmat went from ~23 ms → ~16 ms → ~7 ms → **~5 ms**. ρ went from ~5 ms → ~3 ms with screening. Tile sweep: `doc/GPU_screened_splitk_2026-07-17.md` § Tile sweep results.
+vmat went from ~23 ms → ~16 ms → ~7 ms → **~5 ms**. ρ went from ~5 ms → ~3 ms with screening. Tile sweep: `doc/reports/GPU_screened_splitk_2026-07-17.md` § Tile sweep results.
 
 ### PTCDA (6-31g, grid 2, RTX 3090)
 
@@ -263,7 +263,7 @@ We stopped at step 4–5 for major wins; step 8 deliberately not exhausted.
 | `pyscf/OpenCL/gpu_profiles.py` | Named production configs |
 | `pyscf/OpenCL/gpu_timing.py` | Wall + CL event profiling |
 | `pyscf/OpenCL/tile_config.py` | Compile-time tile SSOT |
-| `doc/GPU_benchmark.md` | Numbers and sweep tables |
+| `doc/reports/GPU_benchmark.md` | Numbers and sweep tables |
 | `doc/opencl_gpu_paths_cookbook.md` | Path / knob compatibility |
 
 **Locked split-K defaults (benzene):** `NPTILE=64`, `NATILE=2`, `WGS_VMAT=128` (profile-only), `vmat_grid_splits=64`.

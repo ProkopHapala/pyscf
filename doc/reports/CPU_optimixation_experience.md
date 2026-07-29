@@ -10,9 +10,9 @@ timestamp: 2026-07-08
 
 This document captures what we learned optimizing **CPU grid XC** for small molecules (`nao ≲ 200`, `ngrids ~ 30k–150k`) in PySCF: grid-parallel ρ and vmat in `libsmalldft`, drop-in `smallDFT.nr_rks`, and full-SCF profiling.
 
-**Not covered here:** GPU OpenCL path (see `doc/GPU_benchmark.md`), general DFT theory, or large-molecule / MGGA / UKS extensions.
+**Not covered here:** GPU OpenCL path (see `doc/reports/GPU_benchmark.md`), general DFT theory, or large-molecule / MGGA / UKS extensions.
 
-**Numbers:** benzene PBE 6-31g grid 3, `nao=66`, `ngrids=143560`, `OPENBLAS_NUM_THREADS=1`, OMP via `lib.num_threads(N)`. Full tables: [/home/prokop/git/pyscf/doc/CPU_benchmark.md](/home/prokop/git/pyscf/doc/CPU_benchmark.md).
+**Numbers:** benzene PBE 6-31g grid 3, `nao=66`, `ngrids=143560`, `OPENBLAS_NUM_THREADS=1`, OMP via `lib.num_threads(N)`. Full tables: [/home/prokop/git/pyscf/doc/reports/CPU_benchmark.md](/home/prokop/git/pyscf/doc/reports/CPU_benchmark.md).
 
 ---
 
@@ -304,8 +304,8 @@ This pattern applies to any **grid-driven integral** where:
 ## Related docs
 
 - [/home/prokop/git/pyscf/doc/smallDFT_cpu_path.md](/home/prokop/git/pyscf/doc/smallDFT_cpu_path.md) — implementation guide
-- [/home/prokop/git/pyscf/doc/CPU_benchmark.md](/home/prokop/git/pyscf/doc/CPU_benchmark.md) — numbers and reproduce commands
-- [/home/prokop/git/pyscf/doc/CPU_small_DFT.chat.md](/home/prokop/git/pyscf/doc/CPU_small_DFT.chat.md) — original analysis
+- [/home/prokop/git/pyscf/doc/reports/CPU_benchmark.md](/home/prokop/git/pyscf/doc/reports/CPU_benchmark.md) — numbers and reproduce commands
+- [/home/prokop/git/pyscf/doc/chats/CPU_small_DFT.chat.md](/home/prokop/git/pyscf/doc/chats/CPU_small_DFT.chat.md) — original analysis
 - [/home/prokop/git/pyscf/.cursor/skills/cpu-perf/SKILL.md](/home/prokop/git/pyscf/.cursor/skills/cpu-perf/SKILL.md) — CPU optimization workflow
 - `expamples_prokop/profile_scf_cycle.py` — proper SCF-cycle profiler
 - `expamples_prokop/test_small_dft.py` — parity and sub-task scaling

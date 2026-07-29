@@ -37,5 +37,5 @@ OPENBLAS_NUM_THREADS=1 PYTHONPATH=/home/prokop/git/pyscf \
 ## Related docs
 
 - Implementation: `doc/smallDFT_cpu_path.md`
-- Benchmarks: `doc/CPU_benchmark.md`
-- Lessons learned: `doc/CPU_optimixation_experience.md`
+- Benchmarks: `doc/reports/CPU_benchmark.md`
+- Lessons learned: `doc/reports/CPU_optimixation_experience.md`

@@ -433,7 +433,7 @@ Record per kernel: time, global/local size, launches, H↔D bytes, approx bytes 
 
 ## Repo-specific: PySCF OpenCL XC (benzene arc)
 
-Validated on small molecules (benzene `nao≈114`). Full numbers: `doc/GPU_benchmark.md`; distilled lessons: `doc/GPU_optimixation_experience.md`.
+Validated on small molecules (benzene `nao≈114`). Full numbers: `doc/reports/GPU_benchmark.md`; distilled lessons: `doc/reports/GPU_optimixation_experience.md`.
 
 ### Profiling (MUST for this repo)
 

@@ -2,7 +2,8 @@
 
 Cookbook: doc/opencl_gpu_paths_cookbook.md
 DF storage / benchmark hygiene: doc/df_storage_and_benchmark_hygiene.md
-DF setup threads: doc/tasks/Accelerate_DF_cderi_setup.md
+DF setup how-to / roadmap: doc/reports/DF_cderi_setup_and_hygiene.md
+DF setup threads task: doc/tasks/Accelerate_DF_cderi_setup.md
 
 Usage:
     mf = dft.RKS(mol, xc='PBE').density_fit()

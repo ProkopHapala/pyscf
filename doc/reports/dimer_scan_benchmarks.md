@@ -77,7 +77,7 @@ CPU r_min = 2.704 Å, E_bind_min = −21.66 kcal/mol.
 
 DFTB reference overlay is qualitative only (different method/basis); do not use for GPU parity gates.
 
-**Detailed report:** [`/home/prokophapala/git/pyscf/doc/opencl-xc-reports/2026-07-dimer-scan-xc-paths.md`](/home/prokophapala/git/pyscf/doc/opencl-xc-reports/2026-07-dimer-scan-xc-paths.md)
+**Detailed report:** [`/home/prokophapala/git/pyscf/doc/reports/2026-07-dimer-scan-xc-paths.md`](/home/prokophapala/git/pyscf/doc/reports/2026-07-dimer-scan-xc-paths.md)
 
 ## File map
 

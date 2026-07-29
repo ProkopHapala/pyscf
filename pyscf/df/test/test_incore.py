@@ -71,6 +71,37 @@ class KnownValues(unittest.TestCase):
         self.assertTrue(numpy.allclose(eri0[idx], j3c))
         self.assertAlmostEqual(lib.finger(j3c), 12.407403711205063, 9)
 
+    def test_aux_e2_compact_shell_pairs(self):
+        ao_loc = gto.moleintor.make_loc(bas, 'int3c2e_sph')
+        shls_slice = (0, mol.nbas, 0, mol.nbas,
+                      mol.nbas, mol.nbas+auxmol.nbas)
+        shl_pairs = numpy.asarray([(i, j) for i in range(mol.nbas)
+                                   for j in range(i+1)][::2], dtype=numpy.int32)
+        pair_idx = []
+        for ish, jsh in shl_pairs:
+            for i in range(ao_loc[ish], ao_loc[ish+1]):
+                for j in range(ao_loc[jsh], ao_loc[jsh+1]):
+                    if ish != jsh or j <= i:
+                        pair_idx.append(i*(i+1)//2+j)
+        ref = gto.moleintor.getints3c(
+            'int3c2e_sph', atm, bas, env, shls_slice,
+            aosym='s2ij', ao_loc=ao_loc)
+        out = gto.moleintor.getints3c_compact(
+            'int3c2e_sph', atm, bas, env, shl_pairs, shls_slice,
+            ao_loc=ao_loc)
+        self.assertTrue(out.flags.c_contiguous)
+        self.assertTrue(numpy.array_equal(out, ref[pair_idx].T))
+        aux_q = numpy.arange(auxmol.nbas) % 2
+        screened = gto.moleintor.getints3c_compact(
+            'int3c2e_sph', atm, bas, env, shl_pairs, shls_slice,
+            ao_loc=ao_loc, pair_q_cond=numpy.ones(len(shl_pairs)),
+            aux_q_cond=aux_q, cutoff=.5)
+        aux_mask = numpy.hstack([
+            numpy.full(ao_loc[k+1]-ao_loc[k], aux_q[k-mol.nbas] > .5)
+            for k in range(mol.nbas, mol.nbas+auxmol.nbas)])
+        self.assertTrue(numpy.array_equal(screened[aux_mask], out[aux_mask]))
+        self.assertTrue(numpy.count_nonzero(screened[~aux_mask]) == 0)
+
     def test_aux_e1(self):
         j3c1 = df.incore.aux_e1(mol, auxmol, intor='int3c2e', aosym='s2ij')
         j3c2 = df.incore.aux_e2(mol, auxmol, intor='int3c2e', aosym='s2ij')

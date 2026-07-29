@@ -234,7 +234,7 @@ Use DFTB only for qualitative long-range decay check, **not** GPU acceptance.
 | `expamples_prokop/profile_h2o_dimer_scan.py` | H₂O wrapper (n0=3) |
 | `expamples_prokop/profile_formic_dimer_scan.py` | Formic wrapper (n0=5) |
 | `expamples_prokop/plot_h2o_dimer_scan_energy.py` | 4-panel diagnostic; `--title` / `--z-label` |
-| `doc/dimer_scan_benchmarks.md` | Concept doc + tutorial |
+| `doc/reports/dimer_scan_benchmarks.md` | Concept doc + tutorial |
 | `doc/topical_audit.md` | Dimer scan section |
 
 ---

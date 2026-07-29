@@ -13,7 +13,7 @@ Design:
 - Timers wrap scf.kernel / get_veff / get_jk / GPU ρ-PBE-vmat stages; CSV is SSOT for plots.
 
 Outputs: debug/profile_<name>_scan/scan_scf_profile.csv, energy_profile_ez.png (primary).
-See /home/prokophapala/git/pyscf/doc/dimer_scan_benchmarks.md.
+See /home/prokophapala/git/pyscf/doc/reports/dimer_scan_benchmarks.md.
 '''
 import argparse
 import csv

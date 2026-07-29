@@ -345,6 +345,70 @@ __kernel void matmul_tiled(
     }
 }
 
+// DF metric whitening C = Q * G.  The 32x8 workgroup computes a 64x64
+// output tile; x-lanes own contiguous columns for coalesced G loads/stores.
+#define DF_GEMM_TM 64
+#define DF_GEMM_TN 64
+#define DF_GEMM_TK 16
+#define DF_GEMM_WGX 32
+#define DF_GEMM_WGY 8
+
+__kernel void df_whiten_f32(
+    __global const float *Q,   // [M,K] row-major metric transform
+    __global const float *G,   // [K,N] row-major compact int3c
+    __global float       *B,   // [M,ldb] row-major compact cderi
+    int M, int N, int K, int ldb, int b_col0)
+{
+    const int lx = get_local_id(0);
+    const int ly = get_local_id(1);
+    const int lid = ly * DF_GEMM_WGX + lx;
+    const int row0 = get_group_id(1) * DF_GEMM_TM;
+    const int col0 = get_group_id(0) * DF_GEMM_TN;
+
+    __local float Qsub[DF_GEMM_TM][DF_GEMM_TK];
+    __local float Gsub[DF_GEMM_TK][DF_GEMM_TN];
+    float acc[8][2];
+    for (int ir = 0; ir < 8; ir++) {
+        acc[ir][0] = 0.0f;
+        acc[ir][1] = 0.0f;
+    }
+
+    for (int k0 = 0; k0 < K; k0 += DF_GEMM_TK) {
+        for (int q = lid; q < DF_GEMM_TM * DF_GEMM_TK; q += DF_GEMM_WGX * DF_GEMM_WGY) {
+            const int ir = q / DF_GEMM_TK;
+            const int ik = q - ir * DF_GEMM_TK;
+            Qsub[ir][ik] = (row0 + ir < M && k0 + ik < K) ? Q[(row0 + ir) * K + k0 + ik] : 0.0f;
+        }
+        for (int q = lid; q < DF_GEMM_TK * DF_GEMM_TN; q += DF_GEMM_WGX * DF_GEMM_WGY) {
+            const int ik = q / DF_GEMM_TN;
+            const int ic = q - ik * DF_GEMM_TN;
+            Gsub[ik][ic] = (k0 + ik < K && col0 + ic < N) ? G[(k0 + ik) * N + col0 + ic] : 0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        for (int ik = 0; ik < DF_GEMM_TK; ik++) {
+            const float g0 = Gsub[ik][lx];
+            const float g1 = Gsub[ik][lx + DF_GEMM_WGX];
+            for (int ir = 0; ir < 8; ir++) {
+                const float q = Qsub[ly + ir * DF_GEMM_WGY][ik];
+                acc[ir][0] = fma(q, g0, acc[ir][0]);
+                acc[ir][1] = fma(q, g1, acc[ir][1]);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    for (int ir = 0; ir < 8; ir++) {
+        const int row = row0 + ly + ir * DF_GEMM_WGY;
+        if (row < M) {
+            const int col_a = col0 + lx;
+            const int col_b = col_a + DF_GEMM_WGX;
+            if (col_a < N) B[row * ldb + b_col0 + col_a] = acc[ir][0];
+            if (col_b < N) B[row * ldb + b_col0 + col_b] = acc[ir][1];
+        }
+    }
+}
+
 // ============================================================
 // Kernel: matmul_tiled_transpose_A
 // C = A^T * B  where A[K,M], B[K,N], C[M,N] all row-major
@@ -915,6 +979,27 @@ __kernel void unpack_tril_batched(
     full[p * nao * nao + i * nao + j] = tril[idx];
 }
 
+// pair_lookup maps a full packed-triangle index to a compact column, or -1.
+// Full-matrix ownership is unique, so inactive entries are zeroed without a
+// separate fill kernel and no scatter atomics are required.
+__kernel void unpack_tril_compact_batched(
+    __global const float *compact,
+    __global const int   *pair_lookup,
+    __global float       *full,
+    int nbatch, int nao, int ncompact)
+{
+    const int i = get_global_id(0);
+    const int j = get_global_id(1);
+    const int p = get_global_id(2);
+    if (p >= nbatch || i >= nao || j >= nao) return;
+
+    const int maxi = max(i, j);
+    const int mini = min(i, j);
+    const int packed = maxi * (maxi + 1) / 2 + mini;
+    const int q = pair_lookup[packed];
+    full[p * nao * nao + i * nao + j] = q >= 0 ? compact[p * ncompact + q] : 0.0f;
+}
+
 // ============================================================
 // Kernel: pack_tril
 // Pack full matrix to triangular
@@ -1417,7 +1502,7 @@ __kernel void eval_ao_mapped_hermite_cart_deriv1_atom(
 // kernels contract directly with Cartesian AOs. Host post-processes
 // vmat_sph = c2s^T @ vmat_cart @ c2s.
 //
-// Design (from doc/ToOpenCL.chat.md):
+// Design (from doc/chats/ToOpenCL.chat.md):
 // - 2D workgroup: (NPTILE grid points, NATILE i-atoms), WGS = NPTILE*NATILE
 // - jatom radials precomputed collectively into local wfRj[NPTILE][NATILE][MAX_SHELL]
 // - iatom radials kept in private Ri[MAX_SHELL]
@@ -1963,7 +2048,7 @@ __kernel void rho_gga_tiled(
 }
 
 // ---- vmat kernels (fast: one workgroup per (iTile,jTile)) ----
-// From doc/ToOpenCL.chat.md optimized design:
+// From doc/chats/ToOpenCL.chat.md optimized design:
 //   workgroup = one (iTile,jTile) atom-pair tile
 //   thread owns QPT AO-pair matrix elements with private acc[QPT]
 //   loop over grid-point tiles in VMAT_NPSUB chunks (keeps __local AO small)

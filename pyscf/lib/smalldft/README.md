@@ -42,5 +42,5 @@ Python switch: `prepare_smalldft_for_scf(..., ao_mode='cache'|'stream')`.
 
 ## Related docs
 
-- `doc/CPU_benchmark.md` — scaling tables and TILE sweep
-- `doc/CPU_optimixation_experience.md` — strategies and false premises
+- `doc/reports/CPU_benchmark.md` — scaling tables and TILE sweep
+- `doc/reports/CPU_optimixation_experience.md` — strategies and false premises

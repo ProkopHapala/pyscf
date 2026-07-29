@@ -2,9 +2,9 @@
 
 **Goal:** Make DFT (pySCF) density generation for FDBM AFM competitive enough that GPU SCF wins are not eaten by setup + ρ(r) projection. Target: ρ-on-grid cost in the same ballpark as DFTB `project_density_dense` (tiled LCAO), and GPU SCF **setup ≪ one SCF cycle** (or clearly amortized across many geometry steps).
 
-**Status:** setup cheap-wins landed (vectorized screen + bbox rmax, 2026-07-28); **ρ_proj GPU prototype landed** (~0.10 s pentacene vs ~18 s numint) — wire into AFM still open.  
+**Status:** setup cheap-wins landed (vectorized screen + bbox rmax, 2026-07-28); DF compact+GPU whiten kernels landed (2026-07-29) — **e2e A0 8.85 → A2 2.09 s** on PTCDA screened ([breakdown](../reports/2026-07-SCF_setup_breakdown.md)); harness integration open. **ρ_proj GPU prototype landed** (~0.10 s pentacene vs ~18 s numint) — wire into AFM still open.  
 **Host:** RTX 3090. **Code SSOT:** `spammm/quantum/pySCF_utils-new.py` + local fork `/home/prokop/git/pyscf`.  
-**Related:** `doc/GTO_FDBM_grid_projection.md` (ρ report), `doc/AGENTS/notes/pyscf-gpu-scf.md`, `doc/Tasks/PerfBenchmark_FDBM.md`, fork `pyscf/OpenCL/` + `expamples_prokop/`.
+**Related:** `doc/reports/GTO_FDBM_grid_projection.md` (ρ report), `doc/AGENTS/notes/pyscf-gpu-scf.md`, `doc/Tasks/PerfBenchmark_FDBM.md`, fork `pyscf/OpenCL/` + `expamples_prokop/`.
 
 ---
 
@@ -62,7 +62,7 @@ DFTB: **3ob-3-1**, `project_density_dense` only (no NA).
 | ρ_proj GPU-path vs DFTB | same grid | ~1000× slower | ~1000× slower |
 | ρ_proj GPU vs CPU pySCF | both CPU `numint` | ~1× | ~1× |
 
-**Update 2026-07-28 (fork projector, not yet in spammm AFM path):** pentacene FDBM box ρ_proj **multizeta ~0.10 s** vs CPU numint **17.7 s** (~170×); vs DFTB 0.02 s still ~5× slower (nao 378 vs 102). See `doc/GTO_FDBM_grid_projection.md`.
+**Update 2026-07-28 (fork projector, not yet in spammm AFM path):** pentacene FDBM box ρ_proj **multizeta ~0.10 s** vs CPU numint **17.7 s** (~170×); vs DFTB 0.02 s still ~5× slower (nao 378 vs 102). See `doc/reports/GTO_FDBM_grid_projection.md`.
 
 **Interpretation:**
 
@@ -126,9 +126,9 @@ Reproduced cold-ish `apply_gpu_profile` ≈ **12–14 s** (task table 10.11 s); 
 
 **Parity (PTCDA, bit-identical CSR):** atom CSR + `pair_gtile_*` (+ optional `gtile_pair_*`) — **PASS**.  
 **Bench screen:** ref **5245 ms** → fast **41 ms** (**~129×**).  
-**End-to-end after screen/rmax fix:** setup **~5.1 s** (was ~12–14 s); SCF **3.8 s / 19 / 0.20 s/cyc**. Remaining ≈ **DF (~5.5 s in `prepare_df`) + grids (~0.7 s)**.
+**End-to-end (isolated process, 2026-07-29):** screened path **8.85 → 3.17 s** (screen/rmax) → **2.09 s** (compact GPU DF prototype). OTF path **3.68 → 3.15 → 2.05 s**. Part tables + accuracy vs CPU DF: [`doc/reports/2026-07-SCF_setup_breakdown.md`](../reports/2026-07-SCF_setup_breakdown.md). Production still uses CPU DF+upload (A1/B1); A2 not wired. SCF cycle unchanged (~0.2 s/cyc).
 
-**Selective DF OMP bump** (`with_df_build_threads`, 2026-07-28): OMP=1→8 helps a lot; **OMP=4→8 only ~5%** — **not satisfactory** for production (already OMP=4). See [`Accelerate_DF_cderi_setup.md`](Accelerate_DF_cderi_setup.md) for GPU TRSM / amortize / strip-pipeline suggestions.
+**Selective DF OMP bump** (`with_df_build_threads`, 2026-07-28): OMP=1→8 helps a lot; **OMP=4→8 only ~5%** — **not satisfactory** as sole fix. How-to: [`doc/reports/DF_cderi_setup_and_hygiene.md`](../reports/DF_cderi_setup_and_hygiene.md); task: [`Accelerate_DF_cderi_setup.md`](Accelerate_DF_cderi_setup.md).
 
 ### Tasks
 
@@ -138,7 +138,7 @@ Reproduced cold-ish `apply_gpu_profile` ≈ **12–14 s** (task table 10.11 s); 
 - [ ] Instrument `apply_gpu_profile` one-liner sub-timers (grid, XC setup, DF).
 - [x] Selective DF build threads (`with_df_build_threads`) — landed; **~5% vs OMP=4 (unsatisfactory)**; see [`Accelerate_DF_cderi_setup.md`](Accelerate_DF_cderi_setup.md) for GPU/OpenMP algorithm next steps.
 - [ ] For **outer geometry loops**: DF **reuse / tip-freeze** (highest product win) — DF task §C.
-- [ ] Target: **setup ≤ 1× mean SCF cycle** — still fail until DF cut/amortized.
+- [ ] Target: **setup ≤ 1× mean SCF cycle** — still fail (~2 s prototype vs ~0.2 s/cyc); need harness + amortize.
 - [ ] Check we are not forcing expensive DF path when unnecessary for AFM tol.
 
 **Refs:** `pyscf/OpenCL/gpu_profiles.py` (`apply_gpu_profile`), `pyscf/OpenCL/grid_screen.py`, `doc/df_storage_and_benchmark_hygiene.md` (fork), `spammm/quantum/pySCF_utils-new.py`.
@@ -147,7 +147,7 @@ Reproduced cold-ish `apply_gpu_profile` ≈ **12–14 s** (task table 10.11 s); 
 
 ## Improvement 2 — Project pySCF DM → ρ as fast as DFTB (tiled LCAO)
 
-**Report (SSOT for this work):** [`doc/GTO_FDBM_grid_projection.md`](../GTO_FDBM_grid_projection.md)
+**Report (SSOT for this work):** [`doc/reports/GTO_FDBM_grid_projection.md`](../reports/GTO_FDBM_grid_projection.md)
 
 ### Today (bottleneck → prototype)
 
@@ -284,7 +284,7 @@ def2-SVP O has **3** s ranks → split does 3 same + 3 cross passes (not just �
   | **multizeta** (GPU boxes) | **0.10** | 5 ms | 0.2 ms | **66 ms** | ~1e-5 sample |
   | split_zeta (GPU boxes) | **0.11** | 21 ms | 0.6 ms | **63 ms** | ~1e-5 sample |
   Earlier 5 s wall was **CPU** `build_tasks` (naive O(n_blocks×natoms) Python), **not** density kernel. Compile/Hermite tables = startup only. Now GPU task build like DFTB.
-- [x] Report: `doc/GTO_FDBM_grid_projection.md`; topical audit section; OpenCL README.
+- [x] Report: `doc/reports/GTO_FDBM_grid_projection.md`; topical audit section; OpenCL README.
 - [ ] Wire into `get_density_from_pyscf` / spammm AFM (GPU path + numint fallback).
 - [ ] PTCDA full-grid bench (same FDBM protocol).
 - [ ] Persistent buffers; optional reuse of SCF Hermite tables; per-shell rcut.
@@ -307,5 +307,5 @@ Do **not** mark this task done until USER confirms benches after the two improve
 ## Suggested order of work
 
 1. **Setup profiling** — done (2026-07-28); cheap screen+rmax landed; **DF amortize** next for z-scans.  
-2. **GTO tiled ρ projector** — prototype + GPU boxes done; **AFM wire + PTCDA** next. Report: `doc/GTO_FDBM_grid_projection.md`.  
+2. **GTO tiled ρ projector** — prototype + GPU boxes done; **AFM wire + PTCDA** next. Report: `doc/reports/GTO_FDBM_grid_projection.md`.  
 3. Re-run the headline table (ρ_proj column) + multi-geometry z-scan amortization demo (e.g. 10 CO heights, one setup).

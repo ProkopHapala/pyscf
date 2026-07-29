@@ -695,7 +695,7 @@ Errors above `~5e-3` indicate a bug (wrong kernel, wrong layout, or wrong sign).
 | `expamples_prokop/test_opencl_xc_scf.py` | **Rigorous benchmark**: all GPU paths vs CPU libxc |
 | `expamples_prokop/profile_dft.py` | Monkey-patch PySCF timers for 1-cycle profiling |
 | `expamples_prokop/sweep_opencl_tiles.py` | Tile-size sweep for auto-tuning |
-| `doc/vmat_optimization_report.md` | vmat kernel optimization report (abTile → local cache) |
+| `doc/reports/rho_vmat_vxc_GPU_optimization.report.md` | vmat kernel optimization report (abTile → local cache; Part 1) |
 
 ---
 

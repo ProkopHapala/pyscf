@@ -8,7 +8,7 @@ to avoid allocating and copying χ at each geometry update.
 
 For RKS+DF production setup use ``prepare_smalldft_for_scf`` (DF incore before
 AO cache). Use ``ao_mode='stream'`` to skip the full-χ buffer (RAM-safe GGA).
-See doc/smallDFT_cpu_path.md, doc/CPU_benchmark.md,
+See doc/smallDFT_cpu_path.md, doc/reports/CPU_benchmark.md,
 doc/df_storage_and_benchmark_hygiene.md.
 
 Usage::

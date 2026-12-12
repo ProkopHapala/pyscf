@@ -129,26 +129,22 @@ def _alloc_xc_gpu_bufs(ctx, ngrids, precision):
     }
 
 def _gpu_reduce_sum(queue, prg, buf_in, n, buf_partial, buf_level2, offset=0):
-    '''Tree-reduce buf_in[offset:offset+n] on GPU; return scalar float.'''
+    '''Tree-reduce buf_in[offset:offset+n] on GPU; final sum in FP64 on host (avoids f32 total-energy ULP jitter).'''
     ng = round_up(n, TILE) // TILE
     if offset == 0:
         _knl(prg, 'reduce_sum')(queue, (round_up(n, TILE),), (TILE,), buf_in, buf_partial, np.int32(n))
     else:
         _knl(prg, 'reduce_sum_offset')(queue, (round_up(n, TILE),), (TILE,), buf_in, np.int32(offset), buf_partial, np.int32(n))
-    if ng <= 1:
-        out = np.empty(1, dtype=np.float32)
+    if ng <= TILE:
+        out = np.empty(ng, dtype=np.float32)
         cl.enqueue_copy(queue, out, buf_partial).wait()
-        return float(out[0])
+        return float(out.sum(dtype=np.float64))
     n2 = ng
     _knl(prg, 'reduce_sum')(queue, (round_up(n2, TILE),), (TILE,), buf_partial, buf_level2, np.int32(n2))
     ng2 = round_up(n2, TILE) // TILE
-    if ng2 <= 1:
-        out = np.empty(1, dtype=np.float32)
-        cl.enqueue_copy(queue, out, buf_level2).wait()
-        return float(out[0])
     out = np.empty(ng2, dtype=np.float32)
     cl.enqueue_copy(queue, out, buf_level2).wait()
-    return float(out.sum())
+    return float(out.sum(dtype=np.float64))
 
 
 def _gpu_nelec_excsum(queue, prg, st, ngrids):
@@ -1279,27 +1275,53 @@ class XCGridPlan:
         self.ctx = get_ctx()
         self.queue = get_queue()
         self.prg = get_prg()
-        ao_eval = self._get_ao_hermite(r0_ang=r0_ang, du=du, rmax_ang=rmax_ang, spline_order=spline_order, rmax_mode=rmax_mode)
-        ncart = ao_eval.plan.ncart
-        natoms = ao_eval.natoms
-        ngrids = self.ngrids
-        if ncart > 1024:
-            raise NotImplementedError(f'On-the-fly kernels support ncart<=1024; got ncart={ncart}')
+        rho_mode = str(rho_mode).lower()
+        vmat_mode = str(vmat_mode).lower()
+        _BOX_MODES = ('box_gemm', 'box_gemm_gto', 'box_gemm_gto_exact')
+        _GTO_BOX_MODES = ('box_gemm_gto', 'box_gemm_gto_exact')
+        if rho_mode not in ('hermite', 'radial_screened') + _BOX_MODES:
+            raise ValueError(f"rho_mode must be 'hermite', 'radial_screened', or in {_BOX_MODES}; got {rho_mode!r}")
+        if vmat_mode not in ('otf', 'radial_precomp', 'radial_screened') + _BOX_MODES:
+            raise ValueError(f"vmat_mode must be 'otf', 'radial_precomp', 'radial_screened', or in {_BOX_MODES}; got {vmat_mode!r}")
+        if (rho_mode in ('radial_screened',) + _BOX_MODES or vmat_mode in ('radial_precomp', 'radial_screened') + _BOX_MODES) and self.xctype != 'GGA':
+            raise NotImplementedError(f'rho_mode={rho_mode}/vmat_mode={vmat_mode} requires GGA')
+        pure_gto_box = (rho_mode in _GTO_BOX_MODES) and (vmat_mode in _GTO_BOX_MODES)
         mf = cl.mem_flags
         fbytes = np.dtype(np.float32).itemsize
         dbytes = np.dtype(np.float64).itemsize
-        c2s = ao_eval.c2s
-        atom_ao0, atom_nao = _atom_ao_layout(ao_eval)
+        ngrids = self.ngrids
+        natoms = self.mol.natm
+        if pure_gto_box:
+            ao_eval = None
+            c2s = np.ascontiguousarray(self.mol.cart2sph_coeff(normalized='sp'), dtype=np.float32)
+            ncart = int(c2s.shape[0])
+            atom_ao0 = np.zeros(natoms, dtype=np.int32)
+            atom_nao = np.zeros(natoms, dtype=np.int32)
+            atom_coords4 = np.zeros((natoms, 4), dtype=np.float32)
+            atom_coords4[:, :3] = self.mol.atom_coords()
+            buf_atom_coords_box = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, atom_coords4.nbytes, atom_coords4)
+        else:
+            ao_eval = self._get_ao_hermite(r0_ang=r0_ang, du=du, rmax_ang=rmax_ang, spline_order=spline_order, rmax_mode=rmax_mode)
+            ncart = ao_eval.plan.ncart
+            natoms = ao_eval.natoms
+            c2s = ao_eval.c2s
+            atom_ao0, atom_nao = _atom_ao_layout(ao_eval)
+            buf_atom_coords_box = ao_eval.buf_atom_coords
+        if ncart > 1024:
+            raise NotImplementedError(f'On-the-fly kernels support ncart<=1024; got ncart={ncart}')
         tc = get_active_tile_config()
         NPTILE, NATILE, WGS_VMAT = tc.NPTILE, tc.NATILE, tc.WGS_VMAT
-        rho_mode = str(rho_mode).lower()
-        if rho_mode not in ('hermite', 'radial_screened'):
-            raise ValueError(f"rho_mode must be 'hermite' or 'radial_screened'; got {rho_mode!r}")
-        if rho_mode == 'radial_screened' and self.xctype != 'GGA':
-            raise NotImplementedError('rho_mode=radial_screened requires GGA')
         use_pair = (NATILE == 1)
         n_iTiles = round_up(natoms, NATILE) // NATILE
-        if rho_mode == 'radial_screened':
+        if rho_mode in _BOX_MODES:
+            rho_knl = 'rho_gga_box_gemm_gto' if rho_mode in _GTO_BOX_MODES else 'rho_gga_box_gemm'
+            n_rho_boxes = (ngrids + 63) // 64
+            rho_global = (n_rho_boxes * 16, 16)
+            rho_local = (16, 16)
+            vmat_global_otf = (natoms, natoms * WGS_VMAT)
+            vmat_local_otf = (1, WGS_VMAT)
+            vmat_knl_otf = 'vmat_gga_pair'
+        elif rho_mode == 'radial_screened':
             rho_knl = 'rho_gga_radial_screened'
             rho_global = (round_up(ngrids, NPTILE),)
             rho_local = (NPTILE,)
@@ -1321,19 +1343,17 @@ class XCGridPlan:
             vmat_global_otf = (n_iTiles, n_jTiles * WGS_VMAT)
             vmat_local_otf = (1, WGS_VMAT)
             vmat_knl_otf = 'vmat_lda_tiled' if self.xctype == 'LDA' else 'vmat_gga_tiled'
-        vmat_mode = str(vmat_mode).lower()
-        if vmat_mode not in ('otf', 'radial_precomp', 'radial_screened'):
-            raise ValueError(f"vmat_mode must be 'otf', 'radial_precomp', or 'radial_screened'; got {vmat_mode!r}")
-        if vmat_mode in ('radial_precomp', 'radial_screened') and self.xctype != 'GGA':
-            raise NotImplementedError(f'vmat_mode={vmat_mode} requires GGA')
         coords4 = np.zeros((ngrids, 4), dtype=np.float32)
         coords4[:, :3] = self.grids.coords
         buf_coords4 = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, coords4.nbytes, coords4)
         vmat_grid_splits = int(vmat_grid_splits)
         if vmat_grid_splits < 1:
             raise ValueError(f'vmat_grid_splits must be >= 1; got {vmat_grid_splits}')
-        if vmat_grid_splits > 1 and vmat_mode not in ('radial_precomp', 'radial_screened'):
-            raise NotImplementedError('vmat_grid_splits>1 is implemented only for vmat_mode in (radial_precomp, radial_screened)')
+        if vmat_grid_splits > 1 and vmat_mode not in ('radial_precomp', 'radial_screened') + _BOX_MODES:
+            raise NotImplementedError('vmat_grid_splits>1 is implemented only for radial_precomp/radial_screened/box_gemm*')
+        need_box_gemm = (rho_mode in _BOX_MODES) or (vmat_mode in _BOX_MODES)
+        need_box_gto = (rho_mode in _GTO_BOX_MODES) or (vmat_mode in _GTO_BOX_MODES)
+        need_box_hermite = (rho_mode == 'box_gemm') or (vmat_mode == 'box_gemm')
         need_radial = (rho_mode == 'radial_screened') or (vmat_mode in ('radial_precomp', 'radial_screened'))
         need_screen = (rho_mode == 'radial_screened') or (vmat_mode == 'radial_screened')
         buf_rad_val = buf_rad_dr = buf_vmat_partial = None
@@ -1392,7 +1412,56 @@ class XCGridPlan:
             self.queue.finish()
             screen_cap['n_atom_list'] = int(gal.size)
             screen_cap['n_pair_list'] = int(pgl.size)
-        if vmat_mode == 'radial_screened':
+        box_bufs = {}
+        box_prg = None
+        box_vmat_splits = vmat_grid_splits
+        box_g_per_split = 0
+        if need_box_gemm:
+            from .box_gemm import (
+                get_box_gemm_prg, build_species_hermite, build_species_gto,
+                compute_shell_rcut, build_box_ao_mask_64, build_vmat_superbox_plan,
+                build_c2s_csr,
+            )
+            gto_fast_exp = (rho_mode != 'box_gemm_gto_exact') and (vmat_mode != 'box_gemm_gto_exact')
+            box_prg = get_box_gemm_prg(self.ctx, gto_fast_exp=gto_fast_exp)
+            if need_box_gto:
+                gto_info = build_species_gto(self.mol, eps=screen_eps, margin_bohr=0.5)
+                cart_meta = gto_info['cart_meta']
+                sh_rcut = gto_info['sh_rcut']
+                sh_pos = gto_info['sh_pos']
+                sh_cart_owner = gto_info['sh_cart_owner']
+                box_bufs['buf_sp_gto_range'] = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, gto_info['sp_gto_range'].nbytes, gto_info['sp_gto_range'])
+                box_bufs['buf_sp_gto_prim'] = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, gto_info['sp_gto_prim'].nbytes, gto_info['sp_gto_prim'])
+                if pure_gto_box:
+                    box_bufs['buf_atom_coords_box'] = buf_atom_coords_box
+            if need_box_hermite:
+                sp_rad_node, cart_meta_h, sh_pos_h, sh_cart_owner_h = build_species_hermite(ao_eval.plan)
+                sh_rcut_h = compute_shell_rcut(ao_eval.plan, eps=screen_eps, margin_bohr=0.5)
+                box_bufs['buf_sp_rad_node'] = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, sp_rad_node.nbytes, sp_rad_node)
+                if not need_box_gto:
+                    cart_meta, sh_rcut, sh_pos, sh_cart_owner = cart_meta_h, sh_rcut_h, sh_pos_h, sh_cart_owner_h
+            ao_act64, box_ao_off, box_ao_list = build_box_ao_mask_64(self.grids.coords, sh_pos, sh_rcut, sh_cart_owner)
+            max_vmat_splits = max(16, (256 * 1024 * 1024) // max(ncart * ncart * 4, 1))
+            eff_vmat_splits = min(vmat_grid_splits, max_vmat_splits)
+            sbox_ao_off, sbox_ao_list, gtile_blk_mask, vmat_tasks, box_g_per_split, box_vmat_splits = build_vmat_superbox_plan(
+                ao_act64, ngrids, eff_vmat_splits, tile_ao=64, sort_by_activity=True)
+            n_vmat_tasks = int(vmat_tasks.shape[0])
+            box_bufs.update({
+                'buf_cart_meta': cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, cart_meta.nbytes, cart_meta),
+                'buf_box_ao_off': cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, box_ao_off.nbytes, box_ao_off),
+                'buf_box_ao_list': cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, max(box_ao_list.nbytes, 4), box_ao_list if box_ao_list.size else np.zeros(1, dtype=np.int32)),
+                'buf_sbox_ao_off': cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, sbox_ao_off.nbytes, sbox_ao_off),
+                'buf_sbox_ao_list': cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, max(sbox_ao_list.nbytes, 4), sbox_ao_list if sbox_ao_list.size else np.zeros(1, dtype=np.int32)),
+                'buf_gtile_blk_mask': cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, gtile_blk_mask.nbytes, gtile_blk_mask),
+                'buf_vmat_tasks': cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, vmat_tasks.nbytes, vmat_tasks),
+                'n_vmat_tasks': n_vmat_tasks,
+            })
+        if vmat_mode in _BOX_MODES:
+            vmat_knl = 'vmat_gga_box_gemm_gto' if vmat_mode in _GTO_BOX_MODES else 'vmat_gga_box_gemm'
+            vmat_global = (box_bufs['n_vmat_tasks'] * 16, 16)
+            vmat_local = (16, 16)
+            vmat_grid_splits = box_vmat_splits
+        elif vmat_mode == 'radial_screened':
             if vmat_grid_splits > 1:
                 vmat_knl = 'vmat_gga_radial_screened_pair_splitk'
                 vmat_global = (natoms, natoms * WGS_VMAT, vmat_grid_splits)
@@ -1409,28 +1478,44 @@ class XCGridPlan:
             vmat_knl = vmat_knl_otf
             vmat_global = vmat_global_otf
             vmat_local = vmat_local_otf
-        hermite_bufs = [
-            None, ao_eval.buf_atom_coords,
-            ao_eval.buf_rad_node,
-            ao_eval.buf_radial_l, ao_eval.buf_radial_cart0,
-            ao_eval.buf_atom_radial_offset, ao_eval.buf_atom_radial_list,
-        ]
-        hermite_params = [
-            np.float32(ao_eval.plan.r0), np.float32(ao_eval.plan.du),
-            np.int32(ao_eval.plan.nrad), np.int32(ncart),
-            np.int32(ngrids), np.int32(natoms), np.int32(ao_eval.plan.spline_order_code),
-        ]
-        buf_dm_cart = cl.Buffer(self.ctx, mf.READ_ONLY, ncart * ncart * fbytes)
+        hermite_bufs = None
+        hermite_params = None
+        if ao_eval is not None:
+            hermite_bufs = [
+                None, ao_eval.buf_atom_coords,
+                ao_eval.buf_rad_node,
+                ao_eval.buf_radial_l, ao_eval.buf_radial_cart0,
+                ao_eval.buf_atom_radial_offset, ao_eval.buf_atom_radial_list,
+            ]
+            hermite_params = [
+                np.float32(ao_eval.plan.r0), np.float32(ao_eval.plan.du),
+                np.int32(ao_eval.plan.nrad), np.int32(ncart),
+                np.int32(ngrids), np.int32(natoms), np.int32(ao_eval.plan.spline_order_code),
+            ]
+        is_c2s_eye = (ncart == self.nao) and bool(np.allclose(c2s, np.eye(self.nao, dtype=np.float32), atol=1e-7))
+        buf_dm_sph = cl.Buffer(self.ctx, mf.READ_ONLY, self.nao * self.nao * fbytes)
+        buf_dm_cart = buf_dm_sph if (need_box_gemm and is_c2s_eye) else cl.Buffer(self.ctx, mf.READ_ONLY, ncart * ncart * fbytes)
         buf_atom_ao0 = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, atom_ao0.nbytes, atom_ao0)
         buf_atom_nao = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, atom_nao.nbytes, atom_nao)
         buf_rho = cl.Buffer(self.ctx, mf.READ_WRITE, 4 * ngrids * fbytes)
         buf_wv = cl.Buffer(self.ctx, mf.READ_WRITE, 4 * ngrids * fbytes)
         buf_vmat = cl.Buffer(self.ctx, mf.READ_WRITE, ncart * ncart * fbytes)
-        if vmat_mode in ('radial_precomp', 'radial_screened') and vmat_grid_splits > 1:
+        if vmat_mode in ('radial_precomp', 'radial_screened') + _BOX_MODES and vmat_grid_splits > 1:
             buf_vmat_partial = cl.Buffer(self.ctx, mf.READ_WRITE, vmat_grid_splits * ncart * ncart * fbytes)
-        buf_dm_sph = cl.Buffer(self.ctx, mf.READ_ONLY, self.nao * self.nao * fbytes)
-        buf_vmat_sph = cl.Buffer(self.ctx, mf.READ_WRITE, self.nao * self.nao * fbytes)
+        buf_vmat_sph = buf_vmat if (need_box_gemm and is_c2s_eye) else cl.Buffer(self.ctx, mf.READ_WRITE, self.nao * self.nao * fbytes)
         buf_c2s_scratch = cl.Buffer(self.ctx, mf.READ_WRITE, ncart * self.nao * fbytes)
+        if need_box_gemm and not is_c2s_eye:
+            (c_off, c_idx, c_val), (ct_off, ct_idx, ct_val) = build_c2s_csr(c2s)
+            box_bufs.update({
+                'buf_c2s_off': cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, c_off.nbytes, c_off),
+                'buf_c2s_idx': cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, c_idx.nbytes, c_idx),
+                'buf_c2s_val': cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, c_val.nbytes, c_val),
+                'buf_c2st_off': cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, ct_off.nbytes, ct_off),
+                'buf_c2st_idx': cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, ct_idx.nbytes, ct_idx),
+                'buf_c2st_val': cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, ct_val.nbytes, ct_val),
+                'k_c2s_left': cl.Kernel(box_prg, 'spmm_c2s_left'),
+                'k_c2s_right': cl.Kernel(box_prg, 'spmm_c2s_right'),
+            })
         weight32 = self.grids.weights.astype(np.float32)
         buf_weight = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, ngrids * fbytes, weight32)
         buf_weight64 = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, ngrids * dbytes, self.grids.weights)
@@ -1442,18 +1527,65 @@ class XCGridPlan:
             else:
                 raise
         xc_gpu_bufs = _alloc_xc_gpu_bufs(self.ctx, ngrids, xc_gpu_prec) if xc_eval_mode == 'gpu' else {}
-        k_rho = cl.Kernel(self.prg, rho_knl)
-        if rho_mode == 'radial_screened':
+        if rho_mode in _GTO_BOX_MODES:
+            k_rho = cl.Kernel(box_prg, rho_knl)
+            k_rho.set_args(buf_coords4, buf_atom_coords_box,
+                           box_bufs['buf_sp_gto_range'], box_bufs['buf_sp_gto_prim'],
+                           box_bufs['buf_cart_meta'], buf_dm_cart,
+                           box_bufs['buf_box_ao_off'], box_bufs['buf_box_ao_list'],
+                           buf_rho, np.int32(ncart), np.int32(ngrids))
+        elif rho_mode == 'box_gemm':
+            k_rho = cl.Kernel(box_prg, rho_knl)
+            r0_f = np.float32(ao_eval.plan.r0)
+            inv_r0_f = np.float32(1.0 / ao_eval.plan.r0)
+            inv_du_f = np.float32(1.0 / ao_eval.plan.du)
+            k_rho.set_args(buf_coords4, buf_atom_coords_box,
+                           box_bufs['buf_sp_rad_node'], box_bufs['buf_cart_meta'],
+                           buf_dm_cart, box_bufs['buf_box_ao_off'], box_bufs['buf_box_ao_list'],
+                           buf_rho, r0_f, inv_r0_f, inv_du_f,
+                           np.int32(ao_eval.plan.nrad), np.int32(ncart), np.int32(ngrids))
+        elif rho_mode == 'radial_screened':
+            k_rho = cl.Kernel(self.prg, rho_knl)
             k_rho.set_args(buf_coords4, buf_atom_coords_h, buf_rad_val, buf_rad_dr,
                            buf_radial_l_h, buf_atom_radial_offset_h, buf_atom_radial_list_h,
                            buf_dm_cart, buf_atom_ao0, buf_atom_nao,
                            buf_gtile_atom_off, buf_gtile_atom_list, buf_rho,
                            np.int32(ncart), np.int32(ngrids), np.int32(natoms))
         else:
+            k_rho = cl.Kernel(self.prg, rho_knl)
             k_rho.set_args(buf_coords4, *hermite_bufs[1:], buf_dm_cart, buf_atom_ao0, buf_atom_nao, buf_rho, *hermite_params)
-        k_vmat = cl.Kernel(self.prg, vmat_knl)
         k_vmat_reduce = None
-        if vmat_mode == 'radial_screened':
+        if vmat_mode in _GTO_BOX_MODES:
+            k_vmat = cl.Kernel(box_prg, vmat_knl)
+            vmat_out_buf = buf_vmat_partial if vmat_grid_splits > 1 else buf_vmat
+            k_vmat.set_args(buf_coords4, buf_atom_coords_box,
+                            box_bufs['buf_sp_gto_range'], box_bufs['buf_sp_gto_prim'],
+                            box_bufs['buf_cart_meta'], buf_wv,
+                            box_bufs['buf_sbox_ao_off'], box_bufs['buf_sbox_ao_list'],
+                            box_bufs['buf_gtile_blk_mask'], box_bufs['buf_vmat_tasks'],
+                            vmat_out_buf,
+                            np.int32(ncart), np.int32(ngrids), np.int32(box_g_per_split))
+            if vmat_grid_splits > 1:
+                k_vmat_reduce = cl.Kernel(self.prg, 'reduce_split_vmat')
+                k_vmat_reduce.set_args(buf_vmat_partial, buf_vmat, np.int32(ncart), np.int32(vmat_grid_splits))
+        elif vmat_mode == 'box_gemm':
+            k_vmat = cl.Kernel(box_prg, vmat_knl)
+            r0_f = np.float32(ao_eval.plan.r0)
+            inv_r0_f = np.float32(1.0 / ao_eval.plan.r0)
+            inv_du_f = np.float32(1.0 / ao_eval.plan.du)
+            vmat_out_buf = buf_vmat_partial if vmat_grid_splits > 1 else buf_vmat
+            k_vmat.set_args(buf_coords4, buf_atom_coords_box,
+                            box_bufs['buf_sp_rad_node'], box_bufs['buf_cart_meta'],
+                            buf_wv, box_bufs['buf_sbox_ao_off'], box_bufs['buf_sbox_ao_list'],
+                            box_bufs['buf_gtile_blk_mask'], box_bufs['buf_vmat_tasks'], vmat_out_buf,
+                            r0_f, inv_r0_f, inv_du_f,
+                            np.int32(ao_eval.plan.nrad), np.int32(ncart), np.int32(ngrids),
+                            np.int32(box_g_per_split))
+            if vmat_grid_splits > 1:
+                k_vmat_reduce = cl.Kernel(self.prg, 'reduce_split_vmat')
+                k_vmat_reduce.set_args(buf_vmat_partial, buf_vmat, np.int32(ncart), np.int32(vmat_grid_splits))
+        elif vmat_mode == 'radial_screened':
+            k_vmat = cl.Kernel(self.prg, vmat_knl)
             if vmat_grid_splits > 1:
                 k_vmat.set_args(buf_coords4, buf_atom_coords_h, buf_rad_val, buf_rad_dr,
                                 buf_radial_l_h, buf_atom_radial_offset_h, buf_atom_radial_list_h,
@@ -1469,6 +1601,7 @@ class XCGridPlan:
                                 buf_pair_gtile_off, buf_pair_gtile_list, buf_vmat,
                                 np.int32(ncart), np.int32(ngrids), np.int32(natoms))
         elif vmat_mode == 'radial_precomp':
+            k_vmat = cl.Kernel(self.prg, vmat_knl)
             if vmat_grid_splits > 1:
                 k_vmat.set_args(buf_coords4, buf_atom_coords_h, buf_rad_val, buf_rad_dr,
                                 buf_radial_l_h, buf_atom_radial_offset_h, buf_atom_radial_list_h,
@@ -1482,11 +1615,17 @@ class XCGridPlan:
                                 buf_atom_ao0, buf_atom_nao, buf_wv, buf_vmat,
                                 np.int32(ncart), np.int32(ngrids), np.int32(natoms))
         else:
+            k_vmat = cl.Kernel(self.prg, vmat_knl)
             k_vmat.set_scalar_arg_dtypes([None] * 11 + [np.float32, np.float32, np.int32, np.int32, np.int32, np.int32, np.int32])
             k_vmat.set_args(buf_coords4, *hermite_bufs[1:], buf_atom_ao0, buf_atom_nao, buf_wv, buf_vmat, *hermite_params)
         self.otf = {
             'ao_eval': ao_eval, 'ncart': ncart, 'natoms': natoms,
             'rho_mode': rho_mode, 'vmat_mode': vmat_mode, 'vmat_grid_splits': vmat_grid_splits,
+            'is_c2s_eye': bool(need_box_gemm and is_c2s_eye),
+            'use_sparse_c2s': bool(need_box_gemm and not is_c2s_eye),
+            'zero_partial_vmat': bool(vmat_mode in _BOX_MODES and vmat_grid_splits > 1),
+            'box_prg': box_prg,
+            **box_bufs,
             'setup_radial_gpu': t_rad, 'screen_stats': screen_stats, 'screen_cap': screen_cap,
             'buf_rad_val': buf_rad_val, 'buf_rad_dr': buf_rad_dr,
             'buf_atom_coords_h': buf_atom_coords_h, 'buf_radial_l_h': buf_radial_l_h,
@@ -1524,7 +1663,7 @@ class XCGridPlan:
         ncart = ot['ncart']
         ngrids = self.ngrids
         nao = self.nao
-        buf_c2s = ot['ao_eval'].buf_c2s
+        buf_c2s = ot['ao_eval'].buf_c2s if ot['ao_eval'] is not None else None
         timing = {} if profile else None
         dm32 = np.ascontiguousarray(dm, dtype=np.float32)
 
@@ -1534,7 +1673,19 @@ class XCGridPlan:
             self.queue.finish()
         _timing_record(timing, 'host_h2d_dm', t0)
 
-        profile_call(self.queue, lambda: _gpu_dm_to_cart(buf_c2s, ot['buf_dm_sph'], ot['buf_c2s_scratch'], ot['buf_dm_cart'], nao, ncart), timing, 'gpu_dm_cart', 'gpu_dm_cart_cl')
+        if ot.get('use_sparse_c2s'):
+            def _dm_c2s_sparse():
+                ot['k_c2s_left'](
+                    self.queue, (round_up(nao, 16), round_up(ncart, 16)), (16, 16),
+                    ot['buf_c2s_off'], ot['buf_c2s_idx'], ot['buf_c2s_val'],
+                    ot['buf_dm_sph'], ot['buf_c2s_scratch'], np.int32(ncart), np.int32(nao))
+                ot['k_c2s_right'](
+                    self.queue, (round_up(ncart, 16), round_up(ncart, 16)), (16, 16),
+                    ot['buf_c2s_off'], ot['buf_c2s_idx'], ot['buf_c2s_val'],
+                    ot['buf_c2s_scratch'], ot['buf_dm_cart'], np.int32(ncart), np.int32(ncart), np.int32(nao))
+            profile_call(self.queue, _dm_c2s_sparse, timing, 'gpu_dm_cart', 'gpu_dm_cart_cl')
+        elif not ot.get('is_c2s_eye'):
+            profile_call(self.queue, lambda: _gpu_dm_to_cart(buf_c2s, ot['buf_dm_sph'], ot['buf_c2s_scratch'], ot['buf_dm_cart'], nao, ncart), timing, 'gpu_dm_cart', 'gpu_dm_cart_cl')
 
         profile_kernel(self.queue, ot['k_rho'], ot['rho_global'], ot['rho_local'], timing, 'gpu_rho', 'gpu_rho_cl')
 
@@ -1542,6 +1693,8 @@ class XCGridPlan:
         nelec, excsum = self._xc_after_rho(ot_xc, ngrids, self.xctype, timing=timing)
 
         if ot.get('k_vmat_reduce') is not None:
+            if ot.get('zero_partial_vmat'):
+                zero_buffer_gpu(ot['buf_vmat_partial'], ot['vmat_grid_splits'] * ncart * ncart)
             profile_kernel(self.queue, ot['k_vmat'], ot['vmat_global'], ot['vmat_local'], timing, 'gpu_vmat_split', 'gpu_vmat_split_cl')
             profile_kernel(self.queue, ot['k_vmat_reduce'], (round_up(ncart * ncart, TILE),), (TILE,), timing, 'gpu_vmat_reduce', 'gpu_vmat_reduce_cl')
             if timing is not None:
@@ -1556,7 +1709,17 @@ class XCGridPlan:
             profile_kernel(self.queue, ot['k_vmat'], ot['vmat_global'], ot['vmat_local'], timing, 'gpu_vmat', 'gpu_vmat_cl')
 
         t0 = _time.perf_counter()
-        _gpu_vmat_cart_to_sph(buf_c2s, ot['buf_vmat'], ot['buf_c2s_scratch'], ot['buf_vmat_sph'], nao, ncart)
+        if ot.get('use_sparse_c2s'):
+            ot['k_c2s_left'](
+                self.queue, (round_up(ncart, 16), round_up(nao, 16)), (16, 16),
+                ot['buf_c2st_off'], ot['buf_c2st_idx'], ot['buf_c2st_val'],
+                ot['buf_vmat'], ot['buf_c2s_scratch'], np.int32(nao), np.int32(ncart))
+            ot['k_c2s_right'](
+                self.queue, (round_up(nao, 16), round_up(nao, 16)), (16, 16),
+                ot['buf_c2st_off'], ot['buf_c2st_idx'], ot['buf_c2st_val'],
+                ot['buf_c2s_scratch'], ot['buf_vmat_sph'], np.int32(nao), np.int32(nao), np.int32(ncart))
+        elif not ot.get('is_c2s_eye'):
+            _gpu_vmat_cart_to_sph(buf_c2s, ot['buf_vmat'], ot['buf_c2s_scratch'], ot['buf_vmat_sph'], nao, ncart)
         cl.enqueue_copy(self.queue, ot['vmat_sph32'], ot['buf_vmat_sph']).wait()
         vmat = ot['vmat_sph32'].astype(np.float64)
         if self.xctype == 'GGA':
@@ -1578,7 +1741,18 @@ class XCGridPlan:
         dm32 = np.ascontiguousarray(dm, dtype=np.float32)
         t0 = _time.perf_counter()
         cl.enqueue_copy(self.queue, ot['buf_dm_sph'], dm32)
-        _gpu_dm_to_cart(ot['ao_eval'].buf_c2s, ot['buf_dm_sph'], ot['buf_c2s_scratch'], ot['buf_dm_cart'], self.nao, ncart)
+        if ot.get('use_sparse_c2s'):
+            nao = self.nao
+            ot['k_c2s_left'](
+                self.queue, (round_up(nao, 16), round_up(ncart, 16)), (16, 16),
+                ot['buf_c2s_off'], ot['buf_c2s_idx'], ot['buf_c2s_val'],
+                ot['buf_dm_sph'], ot['buf_c2s_scratch'], np.int32(ncart), np.int32(nao))
+            ot['k_c2s_right'](
+                self.queue, (round_up(ncart, 16), round_up(ncart, 16)), (16, 16),
+                ot['buf_c2s_off'], ot['buf_c2s_idx'], ot['buf_c2s_val'],
+                ot['buf_c2s_scratch'], ot['buf_dm_cart'], np.int32(ncart), np.int32(ncart), np.int32(nao))
+        elif not ot.get('is_c2s_eye'):
+            _gpu_dm_to_cart(ot['ao_eval'].buf_c2s, ot['buf_dm_sph'], ot['buf_c2s_scratch'], ot['buf_dm_cart'], self.nao, ncart)
         _timing_record(timing, 'gpu_dm_cart', t0)
         t0 = _time.perf_counter()
         cl.enqueue_nd_range_kernel(self.queue, ot['k_rho'], ot['rho_global'], ot['rho_local'])
@@ -1611,9 +1785,11 @@ class XCGridPlan:
                 buf.release()
         ot = getattr(self, 'otf', None)
         if ot is not None:
-            for key in ('buf_coords4', 'buf_dm_cart', 'buf_dm_sph', 'buf_vmat_sph', 'buf_c2s_scratch', 'buf_rad_val', 'buf_rad_dr', 'buf_atom_ao0', 'buf_atom_nao', 'buf_rho', 'buf_wv', 'buf_vmat', 'buf_vmat_partial', 'buf_nelec_exc', 'buf_reduce0', 'buf_reduce1', 'buf_gtile_atom_off', 'buf_gtile_atom_list', 'buf_pair_gtile_off', 'buf_pair_gtile_list'):
+            seen_ids = set()
+            for key in ('buf_coords4', 'buf_dm_cart', 'buf_dm_sph', 'buf_vmat_sph', 'buf_c2s_scratch', 'buf_rad_val', 'buf_rad_dr', 'buf_atom_ao0', 'buf_atom_nao', 'buf_rho', 'buf_wv', 'buf_vmat', 'buf_vmat_partial', 'buf_nelec_exc', 'buf_reduce0', 'buf_reduce1', 'buf_gtile_atom_off', 'buf_gtile_atom_list', 'buf_pair_gtile_off', 'buf_pair_gtile_list', 'buf_sp_rad_node', 'buf_sp_gto_range', 'buf_sp_gto_prim', 'buf_atom_coords_box', 'buf_cart_meta', 'buf_box_ao_off', 'buf_box_ao_list', 'buf_sbox_ao_off', 'buf_sbox_ao_list', 'buf_gtile_blk_mask', 'buf_vmat_tasks', 'buf_c2s_off', 'buf_c2s_idx', 'buf_c2s_val', 'buf_c2st_off', 'buf_c2st_idx', 'buf_c2st_val'):
                 buf = ot.get(key)
-                if buf is not None:
+                if buf is not None and id(buf) not in seen_ids:
+                    seen_ids.add(id(buf))
                     buf.release()
             self.otf = None
             self._otf_ready = False

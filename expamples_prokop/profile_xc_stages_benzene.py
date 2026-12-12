@@ -27,6 +27,8 @@ MODES = (
     ('OTF ρ + rad vmat splitK', 'production_otf_radial_vmat_splitk'),
     ('Radial screened', 'production_radial_screened'),
     ('Radial screened splitK', 'production_radial_screened_splitk'),
+    ('Box GEMM OTF', 'production_box_gemm'),
+    ('Box GEMM GTO', 'production_box_gemm_gto'),
 )
 
 
@@ -69,6 +71,7 @@ def run_gpu(profile, mol, grids, dm, vxc_ref):
     clear_xc_plan_cache()
     init_device(quiet=True)
     mf = dft.RKS(mol, xc='PBE').density_fit()
+    mf.grids = grids  # use the same grid object as the CPU reference (else fresh RKS defaults to level 3)
     t0 = time.perf_counter()
     apply_gpu_profile(mf, profile, setup=True, dm=dm)
     setup_ms = (time.perf_counter() - t0) * 1e3

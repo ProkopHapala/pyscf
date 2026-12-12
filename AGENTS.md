@@ -29,7 +29,7 @@ We develop rigorous scientific software where debuggability, physical consistenc
 - Notes and profiling results go in `doc/`
 - **GPU path cookbook:** `doc/opencl_gpu_paths_cookbook.md` · profiles `pyscf/OpenCL/gpu_profiles.py`
 - **GPU benchmarks / lessons:** `doc/reports/GPU_benchmark.md` · `doc/reports/GPU_optimixation_experience.md`
-- **Best per-cycle GPU XC (small mol, benzene-tuned):** `production_otf_radial_vmat_splitk` — OTF ρ + split-K radial vmat (~12 ms gpu CL vs ~21 ms hybrid); stage driver `expamples_prokop/profile_xc_stages_benzene.py`
+- **Best per-cycle GPU XC (2026-12):** `production_box_gemm_gto` — spatial-box compact-AO GEMM + direct GTO `native_exp2` (PTCDA XC ~47 ms, 11.6× vs old best; use `conv_tol=1e-6`, FP32 noise floor); report `doc/reports/2026-12-12-GTX1650-XC-MD-optimization-report.md`; stage driver `expamples_prokop/profile_xc_stages_benzene.py`. Older best (benzene-tuned): `production_otf_radial_vmat_splitk` (~12 ms benzene)
 - **CPU smallDFT path:** `doc/smallDFT_cpu_path.md` · experience `doc/reports/CPU_optimixation_experience.md` · benchmarks `doc/reports/CPU_benchmark.md`
 - Profiling scripts: `expamples_prokop/profile_dft.py` (CPU baseline), `expamples_prokop/profile_scf_cycle.py` (one SCF cycle, init vs cycle), `expamples_prokop/profile_xc_stages_benzene.py` (XC stage wall+CL), `expamples_prokop/sweep_splitk_tiles.py` (`--neighbor` tile tune), `expamples_prokop/test_small_dft.py` (parity + ρ/vmat scaling)
 - **Dimer scan benchmarks:** `doc/reports/dimer_scan_benchmarks.md` · driver `expamples_prokop/profile_dimer_scan.py` (`--n0` = first atom of fragment 2)

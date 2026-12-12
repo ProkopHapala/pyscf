@@ -20,6 +20,11 @@ def reset_opencl():
     '''Drop cached context/program (e.g. before recompiling with new tile flags).'''
     global _ctx, _queue, _prg, _active_tile_config
     _ctx = _queue = _prg = _active_tile_config = None
+    try:
+        from . import box_gemm as _bg
+        _bg.clear_box_gemm_cache()
+    except Exception:
+        pass
 
 def init_device(device_name=None, quiet=False, tile_config=None, force_rebuild=False):
     '''Initialize OpenCL context and queue. Prefers NVIDIA by default.

@@ -6,21 +6,25 @@ tags: [opencl, dft, xc, gpu]
 
 ## Summary
 
-GPU offload of the RKS exchange–correlation grid integral (ρ projection → PBE vxc → vmat) and density-fitting Coulomb J is implemented in `pyscf/OpenCL/`, integrated into `pyscf/dft/rks.py` via `mf.backend` and `mf.setup_gpu()`. Profile setup now hoists static grid/DF/GPU-plan work before `mf.kernel()`; only density-dependent XC/J/K work remains per SCF cycle. **Best per-cycle XC path (benzene cc-pVDZ, RTX 3090):** `production_radial_screened_splitk` — screened radial ρ + split-K screened vmat (~8 ms gpu CL vs ~13 ms OTF splitK vs ~25 ms full OTF). **Best for PTCDA (6-31g, RTX 3090):** same profile at ~77 ms gpu CL (vs ~354 ms OTF splitK, ~110 ms screened without splitK). Non-split `production_radial_screened` and `production_otf_radial_vmat_splitk` remain valid. Default general path: `production_otf` (no radial setup). Stage timing: `gpu_timing.py` (wall+`queue.finish()` and `clGetEventProfilingInfo`). PBE on GPU verified vs libxc; max |vxc| ~3e-5 on benzene (f32 ρ). Screened split-K session: `doc/reports/GPU_screened_splitk_2026-07-17.md`. **Setup e2e (PTCDA def2-SVP, 2026-07-29):** screened A0 8.85 → A1 screen/rmax 3.17 → A2 compact-DF prototype 2.09 s — [`doc/reports/2026-07-SCF_setup_breakdown.md`](reports/2026-07-SCF_setup_breakdown.md).
+GPU offload of the RKS exchange–correlation grid integral (ρ projection → PBE vxc → vmat) and density-fitting Coulomb J is implemented in `pyscf/OpenCL/`, integrated into `pyscf/dft/rks.py` via `mf.backend` and `mf.setup_gpu()`. Profile setup now hoists static grid/DF/GPU-plan work before `mf.kernel()`; only density-dependent XC/J/K work remains per SCF cycle. **Best XC path (2026-12, verified on GTX 1650): `production_box_gemm_gto`** — spatial-box compact-AO 64×64×16 register-tiled GEMM + direct contracted GTO `native_exp2` (no radial tables at all): PTCDA 6-31g **47 ms** vs 550 ms old best (11.6×), benzene 2.5–2.6 ms, pentacene ~40 ms; 100% Turing occupancy, 0 spills; setup ~40–95 ms/geometry. `production_box_gemm` (species-deduplicated L1-resident Hermite variant) is marginally faster per cycle but less accurate in SCF energy (1e-4 vs 1e-6 Ha class). Older screened split-K paths remain valid references; `production_radial_screened_splitk` received Tier-1 surgical fixes (~1.8×). Full MD-step pipeline (GPU Becke grids 18×, fast `arg_group_grids` 11×, CPU DF-J hidden behind GPU XC): **PTCDA MD step 13.3 s → 3.06 s** — `doc/reports/2026-12-12-GTX1650-XC-MD-optimization-report.md`; DF.build is now the dominant MD cost (~58%). FP32 XC noise floor ⇒ use `conv_tol≥1e-6` on large molecules. Stage timing: `gpu_timing.py` (wall+`queue.finish()` and `clGetEventProfilingInfo`). Screened split-K session: `doc/reports/GPU_screened_splitk_2026-07-17.md`. **Setup e2e (PTCDA def2-SVP, 2026-07-29):** screened A0 8.85 → A1 screen/rmax 3.17 → A2 compact-DF prototype 2.09 s — [`doc/reports/2026-07-SCF_setup_breakdown.md`](reports/2026-07-SCF_setup_breakdown.md).
 
 ## Implementations
 
 | Location | Status | Notes |
 |----------|--------|-------|
-| `pyscf/OpenCL/xc_grid.py` — `XCGridPlan`, setup/run API | active | ρ/PBE/vmat; `vmat_mode='radial_precomp'` + `'radial_screened'`; `vmat_grid_splits` split-K for both; `plan.last_timing` |
+| `pyscf/OpenCL/box_gemm.cl` + `box_gemm.py` — spatial-box compact-AO GEMM XC | **active (best)** | `rho_gga_box_gemm[_gto]` + `vmat_gga_box_gemm[_gto]` 64×64×16 register-tiled GEMM, 100% Turing occupancy, 0 spills; species-dedup Hermite **or** direct GTO `native_exp2`/`exp2` (~0.5 KB tables, no 504 MB radial buffers); 64-pt micro-tile bitmask skip; `spmm_c2s_*` sparse c2s; `becke_partition_f32` GPU Becke + `build_grids_gpu`; report `doc/reports/2026-12-12-GTX1650-XC-MD-optimization-report.md` |
+| `pyscf/OpenCL/xc_grid.py` — `XCGridPlan`, setup/run API | active | ρ/PBE/vmat; `vmat_mode` extended with `box_gemm`/`box_gemm_gto`/`box_gemm_gto_exact`; `vmat_grid_splits` split-K; `_gpu_reduce_sum` FP64 host partial-sum fix; `plan.last_timing` |
+| `expamples_prokop/bench_md_scf_cycle.py` | active | full SCF + MD-step (`step1` + perturbed `MD2`) breakdown driver; `--gpu-grids`, `--project-dm0`, `--df-threads`, `--scf-threads` |
 | `pyscf/OpenCL/gpu_timing.py` — kernel profiling helpers | active | `profile_kernel` (wall+CL events), `profile_call`; requires `PROFILING_ENABLE` queue |
-| `pyscf/OpenCL/kernels.cl` — tiled ρ/vmat, pair kernels | active | OTF tiled/pair, quintic Hermite, radial precomp, **split-K vmat + reduce**, **screened radial ρ/vmat + split-K screened vmat**, PBE, reductions |
+| `pyscf/OpenCL/kernels.cl` — tiled ρ/vmat, pair kernels | active | OTF tiled/pair, quintic Hermite, radial precomp, split-K vmat + reduce, screened radial ρ/vmat + split-K screened vmat (Tier-1 fixes 2026-12: `ii<=jj`, scalar-φ contraction, bank-conflict padding, compact q-mapping, ILP unroll — ~1.8×), PBE, reductions |
+| `pyscf/dft/gen_grid.py` — `arg_group_grids` packed key | active | 1D int64 box key + stable argsort replaces `np.unique(axis=0)`; bit-for-bit identical, **11× faster**; GPU Becke grid build in `box_gemm.build_grids_gpu` |
+| `pyscf/dft/rks.py` — `backend`, `setup_gpu`, `get_veff` | active | Entry point for SCF; backend 3 = CPU/GPU compare; persistent `_J_OVERLAP_POOL` for CPU DF-J ∥ GPU XC overlap (DF-J 100% hidden on PTCDA) |
 | `pyscf/OpenCL/pbe.cl` — GPU PBE vxc | active | f32 default; f64 path with D2H for high precision; unpolarized PBE only |
 | `pyscf/OpenCL/hermite_spline.py` + `radial_hermite.py` | active | Host radial table build; mapped u-grid, cubic/quintic |
 | `pyscf/OpenCL/ao_hermite.py` — GPU Hermite AO setup | active | Optional pre-SCF AO materialization (`ao_proj='hermite_gpu'`) |
 | `pyscf/OpenCL/grid_screen.py` — atom tile screening | active | Rcut from Hermite tails; sparse pair atom lists |
 | `pyscf/OpenCL/df_jk.py` — RI J/K on GPU | active | Cycle J on device; `df_whiten_f32` + compact unpack **landed**; production still CPU `_cderi` + upload — wire resident B (`doc/reports/2026-07-SCF_setup_breakdown.md`) |
-| `pyscf/OpenCL/gpu_profiles.py` | active | profiles + `prepare_df_for_scf` / `with_df_build_threads`; how-to `doc/reports/DF_cderi_setup_and_hygiene.md` |
+| `pyscf/OpenCL/gpu_profiles.py` | active | profiles incl. `production_box_gemm[_gto[_exact]]` (current best) + `prepare_df_for_scf` / `with_df_build_threads`; how-to `doc/reports/DF_cderi_setup_and_hygiene.md` |
 | `pyscf/gto/moleintor.py` + `lib/gto/fill_nr_3c.c` — compact int3c | experimental | `getints3c_compact` / `GTOnr3c_compact_drv`; Schwarz `q_ij×q_aux`; not in `prepare_df_for_scf` yet |
 | `pyscf/df/df.py` — `DF.storage` | active | `'auto'\|'incore'\|'outcore'`; `describe_cderi()`; fail-loud incore |
 | `expamples_prokop/profile_df_setup_speedup.py` | active | DF-only staged vs compact+GPU whiten |
@@ -28,7 +32,6 @@ GPU offload of the RKS exchange–correlation grid integral (ρ projection → P
 | `expamples_prokop/profile_xc_stages_benzene.py` | active | Per-stage wall vs CL timing; benzene benchmark driver for `doc/reports/GPU_benchmark.md` |
 | `expamples_prokop/profile_gpu_amdahl_strict.py` | active | Same-input, additive CPU/GPU full-cycle profile; strict reference for large-molecule Amdahl claims |
 | `expamples_prokop/sweep_splitk_tiles.py` | active | `--neighbor` tile/WGS/splits sweep for split-K profile |
-| `pyscf/dft/rks.py` — `backend`, `setup_gpu`, `get_veff` | active | Entry point for SCF; backend 3 = CPU/GPU compare |
 | CPU reference — `pyscf/dft/numint.py` | active | libxc + CPU `eval_ao`; parity baseline |
 
 ## Parity Status
@@ -49,15 +52,25 @@ GPU offload of the RKS exchange–correlation grid integral (ρ projection → P
 | Compact GPU B vs CPU `L⁻¹G` (PTCDA) | B rel ~8e-5; J rel ~5e-6 vs CPU DF-J | `doc/reports/2026-07-SCF_setup_breakdown.md` §7c; `test_incore.py` compact |
 | GPU f32 DF-J SCF (pentacene) | E offset ~8 mHa vs CPU; ‖g‖ plateaus ~1e-3; do not use conv_tol<1e-3 | `plot_gpu_df_scf_convergence.py`; `apply_gpu_df_scf_tolerances` |
 | Screen `fast` vs `ref` / `rmax` bbox vs exact | CSR parity + rmax Δ≪Å on PTCDA | `grid_screen.py`, setup task |
+| **box_gemm / box_gemm_gto vs CPU NumInt** | max \|vxc\| 3.7e-5 (benzene random DM), 1.8e-6 (benzene cc-pVDZ minao), 6.7–6.9e-5 (PTCDA random DM); gto `native_exp2` ≡ IEEE `exp2` to 3 digits | `profile_xc_stages_benzene.py`; report `doc/reports/2026-12-12-GTX1650-XC-MD-optimization-report.md` §3.1 |
+| **box_gemm_gto converged SCF energy** | \|dE\| 3.5e-7 Ha (benzene cc-pVDZ MD2), 2.6–8.2e-6 Ha (PTCDA `conv_tol=1e-6`, 13–14c matching CPU cycle count) | `bench_md_scf_cycle.py --md-step2`; same report §3.4 |
+| **GPU FP32 Becke grids** | max\|dVxc\| ≤ 4.5e-8, \|dExc\| ~2.4e-6 Ha, \|dNelec\| ~2.7e-6; `arg_group_grids` packed-key sort bit-for-bit identical | report §3.3 |
+| Direct GTO FP32 math vs PySCF FP64 `GTOval_cart_deriv1` | max rel 3.5e-8 (6-31g), 8.3e-8 (cc-pVDZ), 1.4e-7 (cc-pVTZ incl. f) | CPU-only test in optimization session |
 
 ## Open Issues
+
+- **box_gemm self-reported numbers** (2026-12) not yet independently re-verified; `-cl-nv-maxrregcount=64` is NVIDIA-only (occupancy claims are Turing-specific — re-check on other GPUs)
+- **FP32 XC noise floor** ~1e-7 Ha on PTCDA-scale molecules — use `conv_tol≥1e-6` for GPU XC production; hybrid FP32-then-FP64-polish cycles proposed but not implemented (report §4 item 8)
+- **`DF.build` is now the dominant MD-step cost (~58% on PTCDA)** — aux-basis choice, Schwarz-screened compact int3c, GPU int3c2e are the open levers (report §4 item 1–3)
+- box_gemm vmat off-diagonal `(ib,jb)+(jb,ib)` fusion and Morton/Z-order grid sort untried (report §4 items 4–5)
+- XC limited to **LDA + GGA PBE** on GPU eval path; other functionals fall back to CPU libxc (`xc_eval='cpu'`)
 
 - XC limited to **LDA + GGA PBE** on GPU eval path; other functionals fall back to CPU libxc (`xc_eval='cpu'`)
 - **Meta-GGA / hybrid / range-separated** not ported
 - Large molecules (nao≈300+): precomp χ can exceed GPU memory; OTF path required
 - Tile defaults tuned on **benzene / RTX 3090** — re-validate on other GPUs (`doc/reports/GPU_benchmark_1650.md` for GTX 1650; `sweep_splitk_tiles.py --quick`)
 - `WGS_VMAT` optimal value is **profile-specific** (128 for split-K; 256 default for OTF tiled)
-- On **GTX 1650**, OTF often beats split-K; local mem 48 KiB blocks `NATILE=4` / large tiles; PTCDA SCF prefers CPU `smallDFT` cache over GPU XC
+- On **GTX 1650**, OTF often beats split-K; local mem 48 KiB blocks `NATILE=4` / large tiles. ~~PTCDA SCF prefers CPU `smallDFT` cache over GPU XC~~ **superseded 2026-12: `production_box_gemm_gto` beats CPU smallDFT ~19× on PTCDA even on GTX 1650**
 - `MAX_ITILE` / `MAX_AO_ATOM` compile-time caps — molecules with many atoms per tile need tile reconfig or kernel extension
 - K matrix on GPU via DF exists but PBE RKS production profile uses J only
 - `generate_pbe_cl.py` must be re-run when updating libxc PBE source

@@ -160,6 +160,9 @@ Not a separate “path” — applies on top of any variant above.
 | Profile | XC path | fused | ao_proj | xc_eval | DF J | conv_tol | conv_tol_grad | Typical vxc err | Energy / SCF |
 |---------|---------|-------|---------|---------|------|----------|---------------|-----------------|--------------|
 | `cpu_reference` | — | — | — | CPU | CPU | 1e-8 | 1e-5 | 0 (ref) | reference |
+| **`production_box_gemm_gto`** | box_gemm | — | direct GTO | gpu | CPU | **1e-6** | 1e-5 | ~1.8e-6–6.9e-5 | **current best** — direct contracted GTO `native_exp2`, no radial tables; PTCDA XC ~47 ms (11.6× vs split-K), SCF \|dE\| 3.5e-7–8.2e-6 Ha; 2026-12 report |
+| **`production_box_gemm`** | box_gemm | — | Hermite species | gpu | CPU | **1e-6** | 1e-5 | ~1e-4-class | marginally faster per cycle than `_gto` but less accurate in SCF energy; L1-resident species-deduplicated Hermite |
+| `production_box_gemm_gto_exact` | box_gemm | — | direct GTO IEEE exp2 | gpu | CPU | **1e-6** | 1e-5 | ~1e-4 (slower) | debug/reference — IEEE `exp2` instead of `native_exp2`; parity identical to 3 digits |
 | `debug_compare` | OTF | — | — | gpu | both | 1e-8 | 1e-5 | ~3e-6 | debug, max_cycle=5 |
 | `debug_xc_libxc` | precomp | coalesced | auto | **cpu** | CPU | 1e-8 | 1e-5 | ~3e-6 | converges |
 | **`production_otf`** | OTF | — | — | gpu | CPU | 1e-8 | 1e-5 | ~3e-5 | default OTF (ρ+vmat Hermite) |
@@ -174,7 +177,7 @@ Not a separate “path” — applies on top of any variant above.
 | **`fast_full_gpu`** | OTF | — | — | gpu | **GPU** | **1e-3** | **1e-3** | ~8e-6/veff | ~8 mHa offset vs CPU DF; not for tight energy |
 | `legacy_tiled_rowmajor` | precomp | tiled | auto | gpu | CPU | 1e-8 | 1e-5 | ~3e-6 | use coalesced instead |
 
-**Default:** `production_otf` (general). **Fastest XC per cycle (RTX 3090):** `production_radial_screened_splitk` — see `doc/reports/GPU_screened_splitk_2026-07-17.md` and `doc/reports/GPU_benchmark.md`.
+**Default:** `production_otf` (general). **Fastest XC per cycle (2026-12, GTX 1650 verified):** `production_box_gemm_gto` — spatial-box compact-AO GEMM, ~2.5 ms benzene / ~47 ms PTCDA; see `doc/reports/2026-12-12-GTX1650-XC-MD-optimization-report.md`. Note: FP32 noise floor ⇒ use `conv_tol=1e-6` (not 1e-8) for GPU XC production runs on large molecules. Former best: `production_radial_screened_splitk` — `doc/reports/GPU_screened_splitk_2026-07-17.md`.
 
 ### Hybrid OTF ρ + radial vmat
 
@@ -226,7 +229,8 @@ flowchart TD
     C --> I{Optimize veff XC speed?}
     G --> I
     H --> I
-    I -->|yes, max veff XC speed| M[production_radial_screened_splitk]
+    I -->|yes, max veff XC speed (2026-12 best)| M2[production_box_gemm_gto]
+    I -->|yes, radial-table fallback| M[production_radial_screened_splitk]
     I -->|yes, no screening (small mol)| N[production_otf_radial_vmat_splitk]
     I -->|yes, same accuracy| L[production_otf_radial_vmat]
     I -->|yes, relaxed SCF tol OK| J[fast_full_gpu]

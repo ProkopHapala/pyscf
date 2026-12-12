@@ -3317,13 +3317,46 @@ __kernel void rho_gga_radial_precomp_pair(
     }
 }
 
-// ============================================================
-// Screened radial-precomp rho (NEW — does not replace dense kernels)
-// ============================================================
-// Per-gTile active atom lists from grid_screen.py.
-// Symmetric DM: only ia <= ja among active atoms; off-diagonal * 2.
-// Tiny private: Ri[MAX_SHELL], dRi[MAX_SHELL] only. No MAX_ITILE dumps.
-// Local: wfRj/dwfRj[NPTILE][MAX_SHELL] + dm_blk[16][16] (~few KiB).
+// Screened radial-precomp rho (optimized in-place):
+// - Per-gTile active atom lists (sorted ascending) -> inner loop ii <= jj (no wasted barriers).
+// - Scalar-phi DM contraction: rho += scale*phi_i*(D*phi_j), grad += 2*dphi_i*(D*phi_j) + 2*dphi_j*(D^T*phi_i).
+// - Accumulates vJ[ip][b] = sum_{i<j} (phi_i^T D_ij)[b] in __local and unfolds dphi_j ONCE per ja.
+// - Zero private arrays (0 B stack frame); padded __local stride (MAX_AO_ATOM+1) -> 0 bank conflicts.
+
+inline void fill_atom_ao0_radial_precomp(
+    int ns,
+    __local const int *ir_list,
+    __local const int *l_list,
+    __global const float *rad_val,
+    int g,
+    int ngrids,
+    float4 d,
+    __local float *ao)
+{
+    float x = d.x, y = d.y, z = d.z;
+    int ao0 = 0;
+    for (int s = 0; s < ns; s++) {
+        float R = rad_val[ir_list[s] * ngrids + g];
+        int l = l_list[s];
+        if (l == 0) {
+            ao[ao0] = R;
+            ao0 += 1;
+        } else if (l == 1) {
+            ao[ao0    ] = R * x;
+            ao[ao0 + 1] = R * y;
+            ao[ao0 + 2] = R * z;
+            ao0 += 3;
+        } else {
+            ao[ao0    ] = R * x * x;
+            ao[ao0 + 1] = R * x * y;
+            ao[ao0 + 2] = R * x * z;
+            ao[ao0 + 3] = R * y * y;
+            ao[ao0 + 4] = R * y * z;
+            ao[ao0 + 5] = R * z * z;
+            ao0 += 6;
+        }
+    }
+}
 
 __kernel void rho_gga_radial_screened(
     __global const float4 *coords,
@@ -3344,86 +3377,196 @@ __kernel void rho_gga_radial_screened(
     int ip = get_local_id(0);
     int gTile = get_group_id(0);
     int g = gTile * NPTILE + ip;
+    int valid_g = (g < ngrids);
 
-    __local float wfRj[NPTILE][MAX_SHELL];
-    __local float dwfRj[NPTILE][MAX_SHELL];
-    __local float dm_blk[MAX_AO_ATOM][MAX_AO_ATOM];
-    __local int l_j_ns;
-    __local int l_j_ir[MAX_SHELL];
-    __local int l_j_l[MAX_SHELL];
+    __local float aoJ0[NPTILE][MAX_AO_ATOM + 1];
+    __local float vJ[NPTILE][MAX_AO_ATOM + 1];
+    __local float dm_blk[MAX_AO_ATOM][MAX_AO_ATOM + 1];
+    __local int l_j_ns, l_i_ns;
+    __local int l_j_ir[MAX_SHELL], l_j_l[MAX_SHELL];
+    __local int l_i_ir[MAX_SHELL], l_i_l[MAX_SHELL];
 
+    float4 cg = valid_g ? coords[g] : (float4)(0.0f);
     float rho_priv = 0.0f, gx_priv = 0.0f, gy_priv = 0.0f, gz_priv = 0.0f;
-    int i_ir[MAX_SHELL], i_l[MAX_SHELL];
-    float Ri[MAX_SHELL], dRi[MAX_SHELL];
 
     int a0 = gtile_atom_off[gTile];
     int a1 = gtile_atom_off[gTile + 1];
 
     for (int jj = a0; jj < a1; jj++) {
         int ja = gtile_atom_list[jj];
+        int j0 = atom_ao0[ja];
+        int nja = atom_nao[ja];
+        float4 ac_j = atom_coords[ja];
         if (ip == 0)
             load_single_atom_meta_l(ja, natoms, atom_radial_offset, atom_radial_list, radial_l, &l_j_ns, l_j_ir, l_j_l);
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        for (int s = 0; s < MAX_SHELL; s++) {
-            float rv = 0.0f, dr = 0.0f;
-            if (g < ngrids && s < l_j_ns) {
-                int idx = l_j_ir[s] * ngrids + g;
-                rv = rad_val[idx];
-                dr = rad_dr[idx];
+        float4 dj = cg - ac_j;
+        if (valid_g) {
+            fill_atom_ao0_radial_precomp(l_j_ns, l_j_ir, l_j_l, rad_val, g, ngrids, dj, aoJ0[ip]);
+            if (jj > a0) {
+                for (int b = 0; b < nja; b++) vJ[ip][b] = 0.0f;
             }
-            wfRj[ip][s] = rv;
-            dwfRj[ip][s] = dr;
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
 
-        for (int ii = a0; ii < a1; ii++) {
+        // gtile_atom_list[a0:a1] is strictly ascending, so ii <= jj <=> ia <= ja
+        for (int ii = a0; ii <= jj; ii++) {
             int ia = gtile_atom_list[ii];
-            int active = (ia <= ja);
-            int ns_i = 0;
-            float4 di = (float4)(0.0f);
-            float invr_i = 0.0f;
-            for (int s = 0; s < MAX_SHELL; s++) { Ri[s] = 0.0f; dRi[s] = 0.0f; }
-            if (active && g < ngrids) {
-                ns_i = load_atom_ir_l(ia, natoms, atom_radial_offset, atom_radial_list, radial_l, i_ir, i_l);
-                di = coords[g] - atom_coords[ia];
-                float ri = sqrt(di.x*di.x + di.y*di.y + di.z*di.z);
-                invr_i = ri > 1e-20f ? 1.0f / ri : 0.0f;
-                for (int s = 0; s < ns_i; s++) {
-                    int idx = i_ir[s] * ngrids + g;
-                    Ri[s] = rad_val[idx];
-                    dRi[s] = rad_dr[idx];
+            int i0 = atom_ao0[ia];
+            int nia = atom_nao[ia];
+            int not_diag = (ii < jj);
+            float scale = not_diag ? 2.0f : 1.0f;
+
+            if (ip == 0)
+                load_single_atom_meta_l(ia, natoms, atom_radial_offset, atom_radial_list, radial_l, &l_i_ns, l_i_ir, l_i_l);
+            int n_ab = nia * nja;
+            for (int kk = ip; kk < n_ab; kk += NPTILE) {
+                int a = kk / nja;
+                int b = kk - a * nja;
+                dm_blk[a][b] = dm_cart[(i0 + a) * ncart + (j0 + b)];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            if (valid_g) {
+                float4 di = cg - atom_coords[ia];
+                float x = di.x, y = di.y, z = di.z;
+                float ri = sqrt(x * x + y * y + z * z);
+                float invr_i = ri > 1e-20f ? 1.0f / ri : 0.0f;
+                int iao = 0;
+                int ns_i = l_i_ns;
+                for (int si = 0; si < ns_i; si++) {
+                    int ir = l_i_ir[si];
+                    int li = l_i_l[si];
+                    int idx = ir * ngrids + g;
+                    float R = rad_val[idx];
+                    float dR = rad_dr[idx] * invr_i;
+                    float gx = dR * x, gy = dR * y, gz = dR * z;
+                    if (li == 0) {
+                        float u0 = 0.0f;
+                        for (int b = 0; b < nja; b++) {
+                            float d = dm_blk[iao][b];
+                            u0 = fma(d, aoJ0[ip][b], u0);
+                            if (not_diag) vJ[ip][b] = fma(R, d, vJ[ip][b]);
+                        }
+                        rho_priv = fma(scale * R, u0, rho_priv);
+                        float t0 = 2.0f * u0;
+                        gx_priv = fma(gx, t0, gx_priv);
+                        gy_priv = fma(gy, t0, gy_priv);
+                        gz_priv = fma(gz, t0, gz_priv);
+                        iao += 1;
+                    } else if (li == 1) {
+                        float f0 = R * x, f1 = R * y, f2 = R * z;
+                        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f;
+                        for (int b = 0; b < nja; b++) {
+                            float aj = aoJ0[ip][b];
+                            float d0 = dm_blk[iao    ][b];
+                            float d1 = dm_blk[iao + 1][b];
+                            float d2 = dm_blk[iao + 2][b];
+                            u0 = fma(d0, aj, u0);
+                            u1 = fma(d1, aj, u1);
+                            u2 = fma(d2, aj, u2);
+                            if (not_diag) {
+                                float vb = fma(f0, d0, fma(f1, d1, f2 * d2));
+                                vJ[ip][b] += vb;
+                            }
+                        }
+                        rho_priv += scale * (f0 * u0 + f1 * u1 + f2 * u2);
+                        u0 *= 2.0f; u1 *= 2.0f; u2 *= 2.0f;
+                        gx_priv += (gx * x + R) * u0 + (gx * y) * u1 + (gx * z) * u2;
+                        gy_priv += (gy * x) * u0 + (gy * y + R) * u1 + (gy * z) * u2;
+                        gz_priv += (gz * x) * u0 + (gz * y) * u1 + (gz * z + R) * u2;
+                        iao += 3;
+                    } else {
+                        float x2 = x * x, y2 = y * y, z2 = z * z;
+                        float xy = x * y, xz = x * z, yz = y * z;
+                        float f0 = R * x2, f1 = R * xy, f2 = R * xz;
+                        float f3 = R * y2, f4 = R * yz, f5 = R * z2;
+                        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f, u4 = 0.0f, u5 = 0.0f;
+                        for (int b = 0; b < nja; b++) {
+                            float aj = aoJ0[ip][b];
+                            float d0 = dm_blk[iao    ][b];
+                            float d1 = dm_blk[iao + 1][b];
+                            float d2 = dm_blk[iao + 2][b];
+                            float d3 = dm_blk[iao + 3][b];
+                            float d4 = dm_blk[iao + 4][b];
+                            float d5 = dm_blk[iao + 5][b];
+                            u0 = fma(d0, aj, u0);
+                            u1 = fma(d1, aj, u1);
+                            u2 = fma(d2, aj, u2);
+                            u3 = fma(d3, aj, u3);
+                            u4 = fma(d4, aj, u4);
+                            u5 = fma(d5, aj, u5);
+                            if (not_diag) {
+                                float vb = f0 * d0 + f1 * d1 + f2 * d2 + f3 * d3 + f4 * d4 + f5 * d5;
+                                vJ[ip][b] += vb;
+                            }
+                        }
+                        rho_priv += scale * (f0 * u0 + f1 * u1 + f2 * u2 + f3 * u3 + f4 * u4 + f5 * u5);
+                        u0 *= 2.0f; u1 *= 2.0f; u2 *= 2.0f; u3 *= 2.0f; u4 *= 2.0f; u5 *= 2.0f;
+                        gx_priv += (gx * x2 + 2.0f * R * x) * u0 + (gx * xy + R * y) * u1 + (gx * xz + R * z) * u2
+                                 + (gx * y2) * u3 + (gx * yz) * u4 + (gx * z2) * u5;
+                        gy_priv += (gy * x2) * u0 + (gy * xy + R * x) * u1 + (gy * xz) * u2
+                                 + (gy * y2 + 2.0f * R * y) * u3 + (gy * yz + R * z) * u4 + (gy * z2) * u5;
+                        gz_priv += (gz * x2) * u0 + (gz * xy) * u1 + (gz * xz + R * x) * u2
+                                 + (gz * y2) * u3 + (gz * yz + R * y) * u4 + (gz * z2 + 2.0f * R * z) * u5;
+                        iao += 6;
+                    }
                 }
             }
-            for (int kk = ip; kk < PAIR_BLK_SIZE; kk += NPTILE) {
-                int a = kk >> LOG_MAX_AO_ATOM;
-                int b = kk & (MAX_AO_ATOM - 1);
-                float d = 0.0f;
-                if (active && a < atom_nao[ia] && b < atom_nao[ja])
-                    d = dm_cart[(atom_ao0[ia] + a) * ncart + (atom_ao0[ja] + b)];
-                dm_blk[a][b] = d;
-            }
-            barrier(CLK_LOCAL_MEM_FENCE);
-
-            if (active && g < ngrids) {
-                float4 dj = coords[g] - atom_coords[ja];
-                float rj = sqrt(dj.x*dj.x + dj.y*dj.y + dj.z*dj.z);
-                float invr_j = rj > 1e-20f ? 1.0f / rj : 0.0f;
-                float rv, gv1, gv2, gv3;
-                contract_rho_pair_gga_radial_precomp(Ri, dRi, wfRj[ip], dwfRj[ip], dm_blk,
-                                                     ns_i, i_l, l_j_ns, l_j_l, di, dj,
-                                                     invr_i, invr_j, &rv, &gv1, &gv2, &gv3);
-                float scale = (ia == ja) ? 1.0f : 2.0f;
-                rho_priv += scale * rv;
-                gx_priv += scale * gv1;
-                gy_priv += scale * gv2;
-                gz_priv += scale * gv3;
-            }
             barrier(CLK_LOCAL_MEM_FENCE);
         }
+
+        // Unfold ja gradients ONCE and dot with accumulated vJ[ip][0..nja-1]
+        if (jj > a0 && valid_g) {
+            float x = dj.x, y = dj.y, z = dj.z;
+            float rj = sqrt(x * x + y * y + z * z);
+            float invr_j = rj > 1e-20f ? 1.0f / rj : 0.0f;
+            int jao = 0;
+            int ns_j = l_j_ns;
+            for (int sj = 0; sj < ns_j; sj++) {
+                int ir = l_j_ir[sj];
+                int lj = l_j_l[sj];
+                int idx = ir * ngrids + g;
+                float R = rad_val[idx];
+                float dR = rad_dr[idx] * invr_j;
+                float gx = dR * x, gy = dR * y, gz = dR * z;
+                if (lj == 0) {
+                    float v0 = 2.0f * vJ[ip][jao];
+                    gx_priv = fma(gx, v0, gx_priv);
+                    gy_priv = fma(gy, v0, gy_priv);
+                    gz_priv = fma(gz, v0, gz_priv);
+                    jao += 1;
+                } else if (lj == 1) {
+                    float v0 = 2.0f * vJ[ip][jao    ];
+                    float v1 = 2.0f * vJ[ip][jao + 1];
+                    float v2 = 2.0f * vJ[ip][jao + 2];
+                    gx_priv += (gx * x + R) * v0 + (gx * y) * v1 + (gx * z) * v2;
+                    gy_priv += (gy * x) * v0 + (gy * y + R) * v1 + (gy * z) * v2;
+                    gz_priv += (gz * x) * v0 + (gz * y) * v1 + (gz * z + R) * v2;
+                    jao += 3;
+                } else {
+                    float x2 = x * x, y2 = y * y, z2 = z * z;
+                    float xy = x * y, xz = x * z, yz = y * z;
+                    float v0 = 2.0f * vJ[ip][jao    ];
+                    float v1 = 2.0f * vJ[ip][jao + 1];
+                    float v2 = 2.0f * vJ[ip][jao + 2];
+                    float v3 = 2.0f * vJ[ip][jao + 3];
+                    float v4 = 2.0f * vJ[ip][jao + 4];
+                    float v5 = 2.0f * vJ[ip][jao + 5];
+                    gx_priv += (gx * x2 + 2.0f * R * x) * v0 + (gx * xy + R * y) * v1 + (gx * xz + R * z) * v2
+                             + (gx * y2) * v3 + (gx * yz) * v4 + (gx * z2) * v5;
+                    gy_priv += (gy * x2) * v0 + (gy * xy + R * x) * v1 + (gy * xz) * v2
+                             + (gy * y2 + 2.0f * R * y) * v3 + (gy * yz + R * z) * v4 + (gy * z2) * v5;
+                    gz_priv += (gz * x2) * v0 + (gz * xy) * v1 + (gz * xz + R * x) * v2
+                             + (gz * y2) * v3 + (gz * yz + R * y) * v4 + (gz * z2 + 2.0f * R * z) * v5;
+                    jao += 6;
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    if (g < ngrids) {
+    if (valid_g) {
         rho[g] = rho_priv;
         rho[ngrids + g] = gx_priv;
         rho[2 * ngrids + g] = gy_priv;
@@ -3526,13 +3669,28 @@ inline void fill_atom_ao_radial_precomp(
     float4 d,
     __local float *ao)
 {
+    float x = d.x, y = d.y, z = d.z;
     int ao0 = 0;
     for (int s = 0; s < ns; s++) {
-        float f[6];
-        int ir = ir_list[s];
-        int n = unfold_shell(l_list[s], rad_val[ir * ngrids + g], d, f);
-        for (int a = 0; a < n; a++) ao[ao0 + a] = f[a];
-        ao0 += n;
+        float R = rad_val[ir_list[s] * ngrids + g];
+        int l = l_list[s];
+        if (l == 0) {
+            ao[ao0] = R;
+            ao0 += 1;
+        } else if (l == 1) {
+            ao[ao0    ] = R * x;
+            ao[ao0 + 1] = R * y;
+            ao[ao0 + 2] = R * z;
+            ao0 += 3;
+        } else {
+            ao[ao0    ] = R * x * x;
+            ao[ao0 + 1] = R * x * y;
+            ao[ao0 + 2] = R * x * z;
+            ao[ao0 + 3] = R * y * y;
+            ao[ao0 + 4] = R * y * z;
+            ao[ao0 + 5] = R * z * z;
+            ao0 += 6;
+        }
     }
 }
 
@@ -3551,16 +3709,34 @@ inline void fill_atom_aow_gga_radial_precomp(
     float wz,
     __local float *aow)
 {
-    float r = sqrt(d.x*d.x + d.y*d.y + d.z*d.z);
+    float x = d.x, y = d.y, z = d.z;
+    float r = sqrt(x * x + y * y + z * z);
     float invr = r > 1e-20f ? 1.0f / r : 0.0f;
+    float wd = (wx * x + wy * y + wz * z) * invr;
     int ao0 = 0;
     for (int s = 0; s < ns; s++) {
-        float f0[6], f1[6], f2[6], f3[6];
         int ir = ir_list[s];
-        int n = unfold_shell_deriv(l_list[s], rad_val[ir * ngrids + g], rad_dr[ir * ngrids + g], d, invr, f0, f1, f2, f3);
-        for (int a = 0; a < n; a++)
-            aow[ao0 + a] = w0*f0[a] + wx*f1[a] + wy*f2[a] + wz*f3[a];
-        ao0 += n;
+        int idx = ir * ngrids + g;
+        float R = rad_val[idx];
+        float c0 = fma(rad_dr[idx], wd, w0 * R);
+        int l = l_list[s];
+        if (l == 0) {
+            aow[ao0] = c0;
+            ao0 += 1;
+        } else if (l == 1) {
+            aow[ao0    ] = fma(c0, x, wx * R);
+            aow[ao0 + 1] = fma(c0, y, wy * R);
+            aow[ao0 + 2] = fma(c0, z, wz * R);
+            ao0 += 3;
+        } else {
+            aow[ao0    ] = fma(c0, x * x, 2.0f * wx * R * x);
+            aow[ao0 + 1] = fma(c0, x * y, R * fma(wx, y, wy * x));
+            aow[ao0 + 2] = fma(c0, x * z, R * fma(wx, z, wz * x));
+            aow[ao0 + 3] = fma(c0, y * y, 2.0f * wy * R * y);
+            aow[ao0 + 4] = fma(c0, y * z, R * fma(wy, z, wz * y));
+            aow[ao0 + 5] = fma(c0, z * z, 2.0f * wz * R * z);
+            ao0 += 6;
+        }
     }
 }
 
@@ -3684,9 +3860,15 @@ __kernel void vmat_gga_radial_screened_pair(
     int lid = get_local_id(1);
     int ia = get_group_id(0);
     int ja = get_group_id(1);
+    if (ia >= natoms || ja >= natoms) return;
 
-    __local float aowI[NPTILE][MAX_AO_ATOM];
-    __local float aoJ[NPTILE][MAX_AO_ATOM];
+    int pid = upper_pair_id_cl(ia, ja, natoms);
+    int gt0 = pair_gtile_off[pid];
+    int gt1 = pair_gtile_off[pid + 1];
+    if (gt0 >= gt1) return;
+
+    __local float aowI[NPTILE][MAX_AO_ATOM + 1];
+    __local float aoJ[NPTILE][MAX_AO_ATOM + 1];
     __local int l_i_ns;
     __local int l_j_ns;
     __local int l_i_ir[MAX_SHELL];
@@ -3700,61 +3882,77 @@ __kernel void vmat_gga_radial_screened_pair(
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
+    int i0 = atom_ao0[ia];
+    int j0 = atom_ao0[ja];
+    int nia = atom_nao[ia];
+    int nja = atom_nao[ja];
+    int n_ab = nia * nja;
+    float4 ac_i = atom_coords[ia];
+    float4 ac_j = atom_coords[ja];
+
     float acc[PAIR_QPT];
-    for (int t = 0; t < PAIR_QPT; t++) acc[t] = 0.0f;
-
-    int i0 = (ia < natoms) ? atom_ao0[ia] : 0;
-    int j0 = (ja < natoms) ? atom_ao0[ja] : 0;
-    int nia = (ia < natoms) ? atom_nao[ia] : 0;
-    int nja = (ja < natoms) ? atom_nao[ja] : 0;
-
-    int pid = upper_pair_id_cl(ia, ja, natoms);
-    int gt0 = pair_gtile_off[pid];
-    int gt1 = pair_gtile_off[pid + 1];
+    int a_t[PAIR_QPT];
+    int b_t[PAIR_QPT];
+    #pragma unroll
+    for (int t = 0; t < PAIR_QPT; t++) {
+        acc[t] = 0.0f;
+        int q = lid + t * WGS_VMAT;
+        if (q < n_ab) {
+            int a = q / nja;
+            a_t[t] = a;
+            b_t[t] = q - a * nja;
+        } else {
+            a_t[t] = -1;
+            b_t[t] = 0;
+        }
+    }
 
     for (int p = gt0; p < gt1; p++) {
         int gTile = pair_gtile_list[p] * NPTILE;
         for (int k = lid; k < NPTILE; k += WGS_VMAT) {
             int ip = k;
             int g = gTile + ip;
-            if (g < ngrids && ia < natoms && ja < natoms) {
+            if (g < ngrids) {
+                float4 cg = coords[g];
                 float w0 = wv[g];
                 float wx = wv[ngrids + g];
                 float wy = wv[2 * ngrids + g];
                 float wz = wv[3 * ngrids + g];
                 fill_atom_aow_gga_radial_precomp(l_i_ns, l_i_ir, l_i_l, rad_val, rad_dr,
-                                                 g, ngrids, coords[g] - atom_coords[ia],
+                                                 g, ngrids, cg - ac_i,
                                                  w0, wx, wy, wz, aowI[ip]);
                 fill_atom_ao_radial_precomp(l_j_ns, l_j_ir, l_j_l, rad_val,
-                                            g, ngrids, coords[g] - atom_coords[ja], aoJ[ip]);
+                                            g, ngrids, cg - ac_j, aoJ[ip]);
+            } else {
+                for (int a = 0; a < nia; a++) aowI[ip][a] = 0.0f;
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
+        #pragma unroll
         for (int t = 0; t < PAIR_QPT; t++) {
-            int q = lid + t * WGS_VMAT;
-            if (q >= PAIR_BLK_SIZE) continue;
-            int a = q >> LOG_MAX_AO_ATOM;
-            int b = q & (MAX_AO_ATOM - 1);
-            if (a >= nia || b >= nja) continue;
-            float s = 0.0f;
-            for (int ip = 0; ip < NPTILE; ip++) {
-                int g = gTile + ip;
-                if (g >= ngrids) continue;
-                s += aowI[ip][a] * aoJ[ip][b];
+            int a = a_t[t];
+            if (a >= 0) {
+                int b = b_t[t];
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                for (int ip = 0; ip < NPTILE; ip += 4) {
+                    s0 = fma(aowI[ip    ][a], aoJ[ip    ][b], s0);
+                    s1 = fma(aowI[ip + 1][a], aoJ[ip + 1][b], s1);
+                    s2 = fma(aowI[ip + 2][a], aoJ[ip + 2][b], s2);
+                    s3 = fma(aowI[ip + 3][a], aoJ[ip + 3][b], s3);
+                }
+                acc[t] += (s0 + s1) + (s2 + s3);
             }
-            acc[t] += s;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
+    #pragma unroll
     for (int t = 0; t < PAIR_QPT; t++) {
-        int q = lid + t * WGS_VMAT;
-        if (q >= PAIR_BLK_SIZE) continue;
-        int a = q >> LOG_MAX_AO_ATOM;
-        int b = q & (MAX_AO_ATOM - 1);
-        if (ia < natoms && ja < natoms && a < nia && b < nja)
-            vmat[(i0 + a) * ncart + (j0 + b)] = acc[t];
+        int a = a_t[t];
+        if (a >= 0) {
+            vmat[(i0 + a) * ncart + (j0 + b_t[t])] = acc[t];
+        }
     }
 }
 
@@ -3778,9 +3976,38 @@ __kernel void vmat_gga_radial_screened_pair_splitk(
     int ia = get_group_id(0);
     int ja = get_group_id(1);
     int isplit = get_group_id(2);
+    if (ia >= natoms || ja >= natoms) return;
 
-    __local float aowI[NPTILE][MAX_AO_ATOM];
-    __local float aoJ[NPTILE][MAX_AO_ATOM];
+    int i0 = atom_ao0[ia];
+    int j0 = atom_ao0[ja];
+    int nia = atom_nao[ia];
+    int nja = atom_nao[ja];
+    int n_ab = nia * nja;
+
+    int pid = upper_pair_id_cl(ia, ja, natoms);
+    int gt0 = pair_gtile_off[pid];
+    int gt1 = pair_gtile_off[pid + 1];
+    int n_gt = gt1 - gt0;
+    int gt_per_split = (n_gt + nsplit - 1) / nsplit;
+    int p0 = gt0 + isplit * gt_per_split;
+    int p1 = min(gt1, p0 + gt_per_split);
+    int split_off = isplit * ncart * ncart;
+
+    if (p0 >= p1) {
+        #pragma unroll
+        for (int t = 0; t < PAIR_QPT; t++) {
+            int q = lid + t * WGS_VMAT;
+            if (q < n_ab) {
+                int a = q / nja;
+                int b = q - a * nja;
+                partial_vmat[split_off + (i0 + a) * ncart + (j0 + b)] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    __local float aowI[NPTILE][MAX_AO_ATOM + 1];
+    __local float aoJ[NPTILE][MAX_AO_ATOM + 1];
     __local int l_i_ns;
     __local int l_j_ns;
     __local int l_i_ir[MAX_SHELL];
@@ -3794,66 +4021,72 @@ __kernel void vmat_gga_radial_screened_pair_splitk(
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
+    float4 ac_i = atom_coords[ia];
+    float4 ac_j = atom_coords[ja];
+
     float acc[PAIR_QPT];
-    for (int t = 0; t < PAIR_QPT; t++) acc[t] = 0.0f;
-
-    int i0 = (ia < natoms) ? atom_ao0[ia] : 0;
-    int j0 = (ja < natoms) ? atom_ao0[ja] : 0;
-    int nia = (ia < natoms) ? atom_nao[ia] : 0;
-    int nja = (ja < natoms) ? atom_nao[ja] : 0;
-
-    int pid = upper_pair_id_cl(ia, ja, natoms);
-    int gt0 = pair_gtile_off[pid];
-    int gt1 = pair_gtile_off[pid + 1];
-    int n_gt = gt1 - gt0;
-    int gt_per_split = (n_gt + nsplit - 1) / nsplit;
-    int p0 = gt0 + isplit * gt_per_split;
-    int p1 = min(gt1, p0 + gt_per_split);
+    int a_t[PAIR_QPT];
+    int b_t[PAIR_QPT];
+    #pragma unroll
+    for (int t = 0; t < PAIR_QPT; t++) {
+        acc[t] = 0.0f;
+        int q = lid + t * WGS_VMAT;
+        if (q < n_ab) {
+            int a = q / nja;
+            a_t[t] = a;
+            b_t[t] = q - a * nja;
+        } else {
+            a_t[t] = -1;
+            b_t[t] = 0;
+        }
+    }
 
     for (int p = p0; p < p1; p++) {
         int gTile = pair_gtile_list[p] * NPTILE;
         for (int k = lid; k < NPTILE; k += WGS_VMAT) {
             int ip = k;
             int g = gTile + ip;
-            if (g < ngrids && ia < natoms && ja < natoms) {
+            if (g < ngrids) {
+                float4 cg = coords[g];
                 float w0 = wv[g];
                 float wx = wv[ngrids + g];
                 float wy = wv[2 * ngrids + g];
                 float wz = wv[3 * ngrids + g];
                 fill_atom_aow_gga_radial_precomp(l_i_ns, l_i_ir, l_i_l, rad_val, rad_dr,
-                                                 g, ngrids, coords[g] - atom_coords[ia],
+                                                 g, ngrids, cg - ac_i,
                                                  w0, wx, wy, wz, aowI[ip]);
                 fill_atom_ao_radial_precomp(l_j_ns, l_j_ir, l_j_l, rad_val,
-                                            g, ngrids, coords[g] - atom_coords[ja], aoJ[ip]);
+                                            g, ngrids, cg - ac_j, aoJ[ip]);
+            } else {
+                for (int a = 0; a < nia; a++) aowI[ip][a] = 0.0f;
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
+        #pragma unroll
         for (int t = 0; t < PAIR_QPT; t++) {
-            int q = lid + t * WGS_VMAT;
-            if (q >= PAIR_BLK_SIZE) continue;
-            int a = q >> LOG_MAX_AO_ATOM;
-            int b = q & (MAX_AO_ATOM - 1);
-            if (a >= nia || b >= nja) continue;
-            float s = 0.0f;
-            for (int ip = 0; ip < NPTILE; ip++) {
-                int g = gTile + ip;
-                if (g >= ngrids) continue;
-                s += aowI[ip][a] * aoJ[ip][b];
+            int a = a_t[t];
+            if (a >= 0) {
+                int b = b_t[t];
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                for (int ip = 0; ip < NPTILE; ip += 4) {
+                    s0 = fma(aowI[ip    ][a], aoJ[ip    ][b], s0);
+                    s1 = fma(aowI[ip + 1][a], aoJ[ip + 1][b], s1);
+                    s2 = fma(aowI[ip + 2][a], aoJ[ip + 2][b], s2);
+                    s3 = fma(aowI[ip + 3][a], aoJ[ip + 3][b], s3);
+                }
+                acc[t] += (s0 + s1) + (s2 + s3);
             }
-            acc[t] += s;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
+    #pragma unroll
     for (int t = 0; t < PAIR_QPT; t++) {
-        int q = lid + t * WGS_VMAT;
-        if (q >= PAIR_BLK_SIZE) continue;
-        int a = q >> LOG_MAX_AO_ATOM;
-        int b = q & (MAX_AO_ATOM - 1);
-        if (ia < natoms && ja < natoms && a < nia && b < nja) {
-            int idx = (i0 + a) * ncart + (j0 + b);
-            partial_vmat[isplit * ncart * ncart + idx] = acc[t];
+        int a = a_t[t];
+        if (a >= 0) {
+            int idx = (i0 + a) * ncart + (j0 + b_t[t]);
+            partial_vmat[split_off + idx] = acc[t];
         }
     }
 }

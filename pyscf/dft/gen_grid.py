@@ -464,6 +464,11 @@ def arg_group_grids(mol, coords, box_size=GROUP_BOX_SIZE):
     box_ids[box_ids[:,0] > boxes[0], 0] = boxes[0]
     box_ids[box_ids[:,1] > boxes[1], 1] = boxes[1]
     box_ids[box_ids[:,2] > boxes[2], 2] = boxes[2]
+    if tot_boxes < (1 << 62):
+        ny = int(boxes[1]) + 2
+        nz = int(boxes[2]) + 2
+        key = ((box_ids[:, 0] + 1) * ny + (box_ids[:, 1] + 1)) * nz + (box_ids[:, 2] + 1)
+        return key.argsort(kind='stable')
     rev_idx, counts = numpy.unique(box_ids, axis=0, return_inverse=True,
                                    return_counts=True)[1:3]
     return rev_idx.ravel().argsort(kind='stable')

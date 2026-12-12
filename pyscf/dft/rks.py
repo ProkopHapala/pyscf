@@ -34,6 +34,16 @@ from pyscf.dft import gen_grid
 from pyscf.dft import numint
 from pyscf import __config__
 
+_J_OVERLAP_POOL = None
+
+def _get_j_overlap_pool():
+    global _J_OVERLAP_POOL
+    if _J_OVERLAP_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _J_OVERLAP_POOL = ThreadPoolExecutor(max_workers=1)
+    return _J_OVERLAP_POOL
+
+
 def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
     '''Coulomb + XC functional
 
@@ -121,82 +131,75 @@ def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
         return n_gpu, exc_gpu, vxc_gpu
 
     j_future = None
-    _j_pool = None
-    try:
-        if overlap_j:
-            from concurrent.futures import ThreadPoolExecutor
-            # CPU DF-J on worker; GPU XC on this thread (owns OpenCL queue).
-            _j_pool = ThreadPoolExecutor(max_workers=1)
-            j_future = _j_pool.submit(ks.get_j, mol, _dm, hermi)
+    if overlap_j:
+        # CPU DF-J on persistent worker; GPU XC on this thread (owns OpenCL queue).
+        j_future = _get_j_overlap_pool().submit(ks.get_j, mol, _dm, hermi)
 
-        if hermi == 2:  # because rho = 0
-            n, exc, vxc = 0, 0, 0
-        else:
-            max_memory = ks.max_memory - lib.current_memory()[0]
-            if backend & 2:
-                n_gpu, exc_gpu, vxc_gpu = _gpu_xc()
-            if backend & 1:
-                n, exc, vxc = ni.nr_rks(mol, ks.grids, ks.xc, dm, max_memory=max_memory)
-            if backend == 3:
-                err_n = abs(n - n_gpu) / max(abs(n), 1e-10)
-                err_exc = abs(exc - exc_gpu) / max(abs(exc), 1e-10)
-                err_vxc = numpy.abs(vxc - vxc_gpu).max()
-                logger.info(ks, 'GPU/CPU comparison: nelec_err=%.2e exc_err=%.2e vxc_max_err=%.2e',
-                            err_n, err_exc, err_vxc)
-            elif backend == 2:
-                n, exc, vxc = n_gpu, exc_gpu, vxc_gpu
-            logger.debug(ks, 'nelec by numeric integration = %s', n)
-            if ks.do_nlc():
-                if ni.libxc.is_nlc(ks.xc):
-                    xc = ks.xc
-                else:
-                    assert ni.libxc.is_nlc(ks.nlc)
-                    xc = ks.nlc
-                n, enlc, vnlc = ni.nr_nlc_vxc(mol, ks.nlcgrids, xc, dm,
-                                              max_memory=max_memory)
-                exc += enlc
-                vxc += vnlc
-                logger.debug(ks, 'nelec with nlc grids = %s', n)
-            t0 = logger.timer(ks, 'vxc', *t0)
-
-        if not hybrid:
-            vk = None
-            if j_future is not None:
-                vj = j_future.result()
+    if hermi == 2:  # because rho = 0
+        n, exc, vxc = 0, 0, 0
+    else:
+        max_memory = ks.max_memory - lib.current_memory()[0]
+        if backend & 2:
+            n_gpu, exc_gpu, vxc_gpu = _gpu_xc()
+        if backend & 1:
+            n, exc, vxc = ni.nr_rks(mol, ks.grids, ks.xc, dm, max_memory=max_memory)
+        if backend == 3:
+            err_n = abs(n - n_gpu) / max(abs(n), 1e-10)
+            err_exc = abs(exc - exc_gpu) / max(abs(exc), 1e-10)
+            err_vxc = numpy.abs(vxc - vxc_gpu).max()
+            logger.info(ks, 'GPU/CPU comparison: nelec_err=%.2e exc_err=%.2e vxc_max_err=%.2e',
+                        err_n, err_exc, err_vxc)
+        elif backend == 2:
+            n, exc, vxc = n_gpu, exc_gpu, vxc_gpu
+        logger.debug(ks, 'nelec by numeric integration = %s', n)
+        if ks.do_nlc():
+            if ni.libxc.is_nlc(ks.xc):
+                xc = ks.xc
             else:
-                vj = ks.get_j(mol, _dm, hermi)
-            if incremental_jk:
-                vj += vhf_last.vj
-            vxc += vj
-        else:
-            omega, alpha, hyb = ni.rsh_and_hybrid_coeff(ks.xc, spin=mol.spin)
-            if omega == 0:
-                vj, vk = ks.get_jk(mol, _dm, hermi)
-                vk *= hyb
-            elif alpha == 0: # LR=0, only SR exchange
-                vj = ks.get_j(mol, _dm, hermi)
-                vk = ks.get_k(mol, _dm, hermi, omega=-omega)
-                vk *= hyb
-            elif hyb == 0: # SR=0, only LR exchange
-                vj = ks.get_j(mol, _dm, hermi)
-                vk = ks.get_k(mol, _dm, hermi, omega=omega)
-                vk *= alpha
-            else: # SR and LR exchange with different ratios
-                vj, vk = ks.get_jk(mol, _dm, hermi)
-                vk *= hyb
-                vklr = ks.get_k(mol, _dm, hermi, omega=omega)
-                vklr *= (alpha - hyb)
-                vk += vklr
-            if incremental_jk:
-                vj += vhf_last.vj
-                vk += vhf_last.vk
-            vxc += vj - vk * .5
+                assert ni.libxc.is_nlc(ks.nlc)
+                xc = ks.nlc
+            n, enlc, vnlc = ni.nr_nlc_vxc(mol, ks.nlcgrids, xc, dm,
+                                          max_memory=max_memory)
+            exc += enlc
+            vxc += vnlc
+            logger.debug(ks, 'nelec with nlc grids = %s', n)
+        t0 = logger.timer(ks, 'vxc', *t0)
 
-            if ground_state:
-                exc -= numpy.einsum('ij,ji', dm, vk).real * .5 * .5
-    finally:
-        if _j_pool is not None:
-            _j_pool.shutdown(wait=False)
+    if not hybrid:
+        vk = None
+        if j_future is not None:
+            vj = j_future.result()
+        else:
+            vj = ks.get_j(mol, _dm, hermi)
+        if incremental_jk:
+            vj += vhf_last.vj
+        vxc += vj
+    else:
+        omega, alpha, hyb = ni.rsh_and_hybrid_coeff(ks.xc, spin=mol.spin)
+        if omega == 0:
+            vj, vk = ks.get_jk(mol, _dm, hermi)
+            vk *= hyb
+        elif alpha == 0: # LR=0, only SR exchange
+            vj = ks.get_j(mol, _dm, hermi)
+            vk = ks.get_k(mol, _dm, hermi, omega=-omega)
+            vk *= hyb
+        elif hyb == 0: # SR=0, only LR exchange
+            vj = ks.get_j(mol, _dm, hermi)
+            vk = ks.get_k(mol, _dm, hermi, omega=omega)
+            vk *= alpha
+        else: # SR and LR exchange with different ratios
+            vj, vk = ks.get_jk(mol, _dm, hermi)
+            vk *= hyb
+            vklr = ks.get_k(mol, _dm, hermi, omega=omega)
+            vklr *= (alpha - hyb)
+            vk += vklr
+        if incremental_jk:
+            vj += vhf_last.vj
+            vk += vhf_last.vk
+        vxc += vj - vk * .5
+
+        if ground_state:
+            exc -= numpy.einsum('ij,ji', dm, vk).real * .5 * .5
 
     if ground_state:
         ecoul = numpy.einsum('ij,ji', dm, vj).real * .5

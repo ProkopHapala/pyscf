@@ -159,6 +159,48 @@ GPU_PROFILES = {
             'converges_default_scf': True,
         },
     },
+    'production_box_gemm': {
+        'label': 'production_box_gemm',
+        'description': 'Spatial-box compact-AO 64x64x16 GEMM + species-deduplicated L1 Hermite OTF + per-shell screening + micro-tile skip + sparse c2s; GPU PBE; CPU DF J.',
+        'mf_backend': 2,
+        'df_backend': 1,
+        'xc_path': 'onthefly',
+        'setup_kw': {'xc_eval': 'gpu', 'gpu_xc': 'auto', 'rho_mode': 'box_gemm', 'vmat_mode': 'box_gemm', 'vmat_grid_splits': 256},
+        'scf_kw': {'conv_tol': 1e-8, 'conv_tol_grad': 1e-5, 'overlap_j_xc': True},
+        'accuracy': {
+            'vxc_max_vs_cpu': '~1e-6 (physical DM), ~3e-5 (random DM)',
+            'energy_note': 'Kernels: box_gemm.cl (rho_gga_box_gemm + vmat_gga_box_gemm) + reduce_split_vmat',
+            'converges_default_scf': True,
+        },
+    },
+    'production_box_gemm_gto': {
+        'label': 'production_box_gemm_gto',
+        'description': 'Spatial-box compact-AO 64x64x16 GEMM + direct contracted GTO (native_exp2, zero Hermite tables, zero sqrt/log1p/1/r) + micro-tile skip + sparse c2s.',
+        'mf_backend': 2,
+        'df_backend': 1,
+        'xc_path': 'onthefly',
+        'setup_kw': {'xc_eval': 'gpu', 'gpu_xc': 'auto', 'rho_mode': 'box_gemm_gto', 'vmat_mode': 'box_gemm_gto', 'vmat_grid_splits': 256},
+        'scf_kw': {'conv_tol': 1e-8, 'conv_tol_grad': 1e-5, 'overlap_j_xc': True},
+        'accuracy': {
+            'vxc_max_vs_cpu': 'expected ~1e-6 (f32 machine precision; verify native_exp2 parity)',
+            'energy_note': 'Kernels: box_gemm.cl (-DGTO_FAST_EXP=1) + reduce_split_vmat; skips Hermite setup.',
+            'converges_default_scf': True,
+        },
+    },
+    'production_box_gemm_gto_exact': {
+        'label': 'production_box_gemm_gto_exact',
+        'description': 'Same as production_box_gemm_gto but with IEEE exp2() instead of native_exp2() for accuracy A/B.',
+        'mf_backend': 2,
+        'df_backend': 1,
+        'xc_path': 'onthefly',
+        'setup_kw': {'xc_eval': 'gpu', 'gpu_xc': 'auto', 'rho_mode': 'box_gemm_gto_exact', 'vmat_mode': 'box_gemm_gto_exact', 'vmat_grid_splits': 256},
+        'scf_kw': {'conv_tol': 1e-8, 'conv_tol_grad': 1e-5, 'overlap_j_xc': True},
+        'accuracy': {
+            'vxc_max_vs_cpu': '~1e-6 (exact f32 exp2)',
+            'energy_note': 'Kernels: box_gemm.cl (exp2) + reduce_split_vmat.',
+            'converges_default_scf': True,
+        },
+    },
     'production_coalesced': {
         'label': 'production_coalesced',
         'description': 'Precomp chi[iAO,iG] + coalesced rho/vmat + GPU PBE; CPU DF J. Best for small/fixed geometry.',
@@ -479,7 +521,7 @@ def _ensure_splitk_tile_config(setup_kw, quiet=True):
     Screened split-K uses WGS_VMAT=64 (screened sweep winner for PTCDA).
     Override via setup_kw['splitk_wgs'].
     '''
-    if setup_kw.get('vmat_grid_splits', 1) <= 1:
+    if setup_kw.get('vmat_grid_splits', 1) <= 1 or str(setup_kw.get('vmat_mode', '')).startswith('box_gemm'):
         return
     from pyscf.OpenCL import init_device, reset_opencl
     from pyscf.OpenCL.tile_config import get_active_tile_config, TileConfig

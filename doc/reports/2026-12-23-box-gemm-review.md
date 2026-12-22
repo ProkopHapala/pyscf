@@ -46,3 +46,38 @@ Wall time per XC call, minimum of 10 after 5 warm-up calls, run sequentially.
 | PTCDA cc-pVDZ | 168 / 490 | 3.36x | 1.71x | 73% |
 
 k-d tree grid ordering is not worth it: on PTCDA it cuts estimated rho GEMM work by 10% but raises vmat block-tiles by 6%.
+
+Sections 1-3 describe the state *before* the changes below.
+
+## 4. Fixes
+
+| # | Fix |
+|---|---|
+| 1 | Missing files committed. |
+| 2 | `MAX_CACHED_PLANS = 2`. Old plans are dropped, not released, so a plan still held by an `mf` stays valid. PTCDA VRAM is flat at 636 MiB over 8 geometries (~960 MiB with the phi cache of section 5). |
+| 3 | `conv_tol=1e-6` in the three `box_gemm*` profiles. PTCDA converges in 21 cycles with profile defaults. Other FP32 profiles still use 1e-8. |
+| 4 | `setup_onthefly` raises `NotImplementedError` when an atom exceeds `MAX_AO_ATOM` / `MAX_SHELL`. |
+| 5 | Non-PBE raises unless `xc_eval='cpu'` is given: `apply_gpu_profile(mf, name, xc_eval='cpu')`. **Behaviour change** for scripts that relied on the silent fallback. |
+| 6 | `mol_c2s()` returns the identity for `mol.cart`. |
+| 7 | `tests/test_box_gemm_parity.py` (29 tests, ~5 s), `expamples_prokop/bench_xc_ab.py`, `bench_md_scf_cycle.py --conv-tol`. |
+
+Known and not fixed: `expamples_prokop/test_opencl_xc_scf.py` crashes in the old `fused='gemm'` fallback (`INVALID_COMMAND_QUEUE`); it did so before these changes too.
+
+## 5. Speedup experiments
+
+Commands: `bench_xc_ab.py --rounds 1`, one process at a time. Minimum times, `box_gemm_gto`; "before" = commit `79c931366`.
+
+| System | wall before -> after | rho CL | vmat CL |
+|---|---:|---:|---:|
+| benzene 6-31g | 2.96 -> 2.72 ms (-8%) | 1.32 -> 1.10 | 1.28 -> 1.23 |
+| benzene cc-pVDZ | 10.52 -> 8.73 ms (-17%) | 4.18 -> 3.49 | 5.59 -> 4.76 |
+| PTCDA 6-31g | 50.12 -> 44.47 ms (-11%) | 20.16 -> 16.66 | 27.12 -> 24.83 |
+
+Errors against CPU are unchanged. PTCDA SCF (step 1): 21 cycles, 1.63 s, |dE| = 6.0e-6 Ha.
+
+1. **Fuse vmat blocks (i,j) and (j,i): adopted.** An off-diagonal task computes `A_i^T Phi_j + Phi_i^T A_j` as one 16-wide GEMM (8 points x 2 sides). Registers and local memory are unchanged, and each AO is evaluated once instead of twice.
+2. **Reuse phi in rho: adopted.** AO values of the active AOs are cached in VRAM once per geometry (`phi_cache_mb=512`; 154 MiB and ~3 ms for PTCDA 6-31g, 243 MiB for cc-pVDZ). Above the budget they are evaluated on the fly. The switch must be compile-time: a runtime `use_phi` argument gained only 6% on rho instead of ~17%.
+3. **Radials per shell: not implemented.** Making *all* remaining exponentials free would take PTCDA from 44.5 to 40.9 ms (-8%). Per-shell evaluation removes only ~44% of them, so at most ~3-4%.
+4. **k-d tree grid order: rejected** (section 3).
+
+What remains is mostly GEMM, local/global memory traffic and barriers, so further AO-evaluation tricks will not help much. In the 2026-12-12 report `DF.build` is 58% of the PTCDA MD step; that is the larger target.

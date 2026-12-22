@@ -275,7 +275,7 @@ def build_vmat_superbox_plan(ao_active_64, ngrids, nsplit, tile_ao=64, sort_by_a
         gtile_blk_mask[gt0:gt1] = masks_s
 
         for ib in range(nb):
-            for jb in range(nb):
+            for jb in range(ib, nb):  # upper blocks only: kernel folds (jb, ib) into (ib, jb); caller adds the transpose
                 req_u = np.uint32((1 << ib) | (1 << jb))
                 # Skip task completely if no micro-tile in this super-box has both ib & jb active
                 if not np.any((masks_s & req_u) == req_u):

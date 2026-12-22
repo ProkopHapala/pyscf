@@ -671,11 +671,17 @@ __kernel void vmat_gga_box_gemm(
     float C30=0.f, C31=0.f, C32=0.f, C33=0.f;
 
     const int is_diag = (i_off == j_off);
+    // Diagonal block: 16 points/step, C = AOW_i^T PHI_i (caller adds the transpose).
+    // Off-diagonal (i_off < j_off only): 8 points/step, k = [AOW_i|PHI_i].[PHI_j|AOW_j], so
+    // C = AOW_i^T PHI_j + PHI_i^T AOW_j covers both (i,j) and (j,i) with each AO evaluated once.
+    const int npt = is_diag ? 16 : 8;
+    const int ip = is_diag ? lx : (lx & 7);
+    const int side_j = !is_diag && (lx >> 3);
     for (int gt_base = g_start; gt_base < g_end; gt_base += 64) {
         if ((gtile_blk_mask[gt_base >> 6] & req_mask) != req_mask) continue;
         int gt_end = min(g_end, gt_base + 64);
-        for (int g0 = gt_base; g0 < gt_end; g0 += 16) {
-            int g = g0 + lx;
+        for (int g0 = gt_base; g0 < gt_end; g0 += npt) {
+            int g = g0 + ip;
             int valid = (g < gt_end);
             float4 cg = valid ? coords[g] : (float4)(0.0f);
             float w0 = valid ? wv[g] : 0.0f;
@@ -683,40 +689,18 @@ __kernel void vmat_gga_box_gemm(
             float wy = valid ? wv[2 * ngrids + g] : 0.0f;
             float wz = valid ? wv[3 * ngrids + g] : 0.0f;
 
-            if (is_diag) {
-                #pragma unroll
-                for (int r = 0; r < 4; r++) {
-                    int row = ly + r * 16;
-                    int mu_i = l_i_mu[row];
-                    if (mu_i >= 0 && valid) {
-                        int4 m = cart_meta[mu_i];
-                        float2 av = eval_aow_val_species(cg - atom_coords[m.x], m.y, m.z, w0, wx, wy, wz, sp_rad_node, r0, inv_r0, inv_du, nrad);
-                        AOW_sub[row][lx] = av.x;
-                        PHI_sub[row][lx] = av.y;
-                    } else {
-                        AOW_sub[row][lx] = 0.0f;
-                        PHI_sub[row][lx] = 0.0f;
-                    }
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                int row = ly + r * 16;
+                int mu = side_j ? l_j_mu[row] : l_i_mu[row];
+                float2 av = (float2)(0.0f);
+                if (mu >= 0 && valid) {
+                    int4 m = cart_meta[mu];
+                    av = eval_aow_val_species(cg - atom_coords[m.x], m.y, m.z, w0, wx, wy, wz, sp_rad_node, r0, inv_r0, inv_du, nrad);
                 }
-            } else {
-                #pragma unroll
-                for (int r = 0; r < 4; r++) {
-                    int row = ly + r * 16;
-                    int mu_i = l_i_mu[row];
-                    if (mu_i >= 0 && valid) {
-                        int4 m = cart_meta[mu_i];
-                        AOW_sub[row][lx] = eval_aow_species(cg - atom_coords[m.x], m.y, m.z, w0, wx, wy, wz, sp_rad_node, r0, inv_r0, inv_du, nrad);
-                    } else {
-                        AOW_sub[row][lx] = 0.0f;
-                    }
-                    int mu_j = l_j_mu[row];
-                    if (mu_j >= 0 && valid) {
-                        int4 m = cart_meta[mu_j];
-                        PHI_sub[row][lx] = eval_ao_val_species(cg - atom_coords[m.x], m.y, m.z, sp_rad_node, inv_r0, inv_du, nrad);
-                    } else {
-                        PHI_sub[row][lx] = 0.0f;
-                    }
-                }
+                if (is_diag)     { AOW_sub[row][lx] = av.x; PHI_sub[row][lx]     = av.y; }
+                else if (side_j) { PHI_sub[row][ip] = av.y; PHI_sub[row][ip + 8] = av.x; }
+                else             { AOW_sub[row][ip] = av.x; AOW_sub[row][ip + 8] = av.y; }
             }
             barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -822,11 +806,17 @@ __kernel void vmat_gga_box_gemm_gto(
     float C30=0.f, C31=0.f, C32=0.f, C33=0.f;
 
     const int is_diag = (i_off == j_off);
+    // Diagonal block: 16 points/step, C = AOW_i^T PHI_i (caller adds the transpose).
+    // Off-diagonal (i_off < j_off only): 8 points/step, k = [AOW_i|PHI_i].[PHI_j|AOW_j], so
+    // C = AOW_i^T PHI_j + PHI_i^T AOW_j covers both (i,j) and (j,i) with each AO evaluated once.
+    const int npt = is_diag ? 16 : 8;
+    const int ip = is_diag ? lx : (lx & 7);
+    const int side_j = !is_diag && (lx >> 3);
     for (int gt_base = g_start; gt_base < g_end; gt_base += 64) {
         if ((gtile_blk_mask[gt_base >> 6] & req_mask) != req_mask) continue;
         int gt_end = min(g_end, gt_base + 64);
-        for (int g0 = gt_base; g0 < gt_end; g0 += 16) {
-            int g = g0 + lx;
+        for (int g0 = gt_base; g0 < gt_end; g0 += npt) {
+            int g = g0 + ip;
             int valid = (g < gt_end);
             float4 cg = valid ? coords[g] : (float4)(0.0f);
             float w0 = valid ? wv[g] : 0.0f;
@@ -834,40 +824,18 @@ __kernel void vmat_gga_box_gemm_gto(
             float wy = valid ? wv[2 * ngrids + g] : 0.0f;
             float wz = valid ? wv[3 * ngrids + g] : 0.0f;
 
-            if (is_diag) {
-                #pragma unroll
-                for (int r = 0; r < 4; r++) {
-                    int row = ly + r * 16;
-                    int mu_i = l_i_mu[row];
-                    if (mu_i >= 0 && valid) {
-                        int4 m = cart_meta[mu_i];
-                        float2 av = eval_aow_val_gto(cg - atom_coords[m.x], m.y, m.z, w0, wx, wy, wz, sp_gto_range, sp_gto_prim);
-                        AOW_sub[row][lx] = av.x;
-                        PHI_sub[row][lx] = av.y;
-                    } else {
-                        AOW_sub[row][lx] = 0.0f;
-                        PHI_sub[row][lx] = 0.0f;
-                    }
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                int row = ly + r * 16;
+                int mu = side_j ? l_j_mu[row] : l_i_mu[row];
+                float2 av = (float2)(0.0f);
+                if (mu >= 0 && valid) {
+                    int4 m = cart_meta[mu];
+                    av = eval_aow_val_gto(cg - atom_coords[m.x], m.y, m.z, w0, wx, wy, wz, sp_gto_range, sp_gto_prim);
                 }
-            } else {
-                #pragma unroll
-                for (int r = 0; r < 4; r++) {
-                    int row = ly + r * 16;
-                    int mu_i = l_i_mu[row];
-                    if (mu_i >= 0 && valid) {
-                        int4 m = cart_meta[mu_i];
-                        AOW_sub[row][lx] = eval_aow_gto(cg - atom_coords[m.x], m.y, m.z, w0, wx, wy, wz, sp_gto_range, sp_gto_prim);
-                    } else {
-                        AOW_sub[row][lx] = 0.0f;
-                    }
-                    int mu_j = l_j_mu[row];
-                    if (mu_j >= 0 && valid) {
-                        int4 m = cart_meta[mu_j];
-                        PHI_sub[row][lx] = eval_ao_val_gto(cg - atom_coords[m.x], m.y, m.z, sp_gto_range, sp_gto_prim);
-                    } else {
-                        PHI_sub[row][lx] = 0.0f;
-                    }
-                }
+                if (is_diag)     { AOW_sub[row][lx] = av.x; PHI_sub[row][lx]     = av.y; }
+                else if (side_j) { PHI_sub[row][ip] = av.y; PHI_sub[row][ip + 8] = av.x; }
+                else             { AOW_sub[row][ip] = av.x; AOW_sub[row][ip + 8] = av.y; }
             }
             barrier(CLK_LOCAL_MEM_FENCE);
 

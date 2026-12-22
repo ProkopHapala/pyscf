@@ -597,7 +597,7 @@ class KohnShamDFT:
         '''
         if profile is not None:
             from pyscf.OpenCL.gpu_profiles import apply_gpu_profile
-            return apply_gpu_profile(self, profile, setup=True, dm=dm)
+            return apply_gpu_profile(self, profile, setup=True, dm=dm, **kwargs)
         if mol is None:
             mol = self.mol
         self.initialize_grids(mol, dm)

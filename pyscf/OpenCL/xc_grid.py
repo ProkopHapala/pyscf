@@ -9,6 +9,7 @@ from pyscf.gto.eval_gto import BLKSIZE, NBINS, CUTOFF
 from .gpu_timing import profile_kernel, profile_call, event_elapsed_s
 from . import get_ctx, get_queue, get_prg, round_up, get_device_mem_info
 from .tile_config import get_active_tile_config
+from .radial_hermite import mol_c2s
 from .buffers import CLBuffer
 
 TILE = 32
@@ -792,13 +793,8 @@ class XCGridPlan:
         elif fused == 'gemm':
             buf_aodm_full = [cl.Buffer(self.ctx, mf.READ_WRITE, ngrids * nao * FBYTES) for _ in range(4)]
             buf_aow_full = cl.Buffer(self.ctx, mf.READ_WRITE, ngrids * nao * FBYTES)
-        try:
-            xc_eval_mode, xc_gpu_prec = _resolve_xc_eval(xc_eval, gpu_xc, self.xc_code, self.xctype)
-        except ValueError:
-            if xc_eval == 'gpu':
-                xc_eval_mode, xc_gpu_prec = 'cpu', None
-            else:
-                raise
+        # Fail fast: non-PBE functionals need an explicit xc_eval='cpu' (used to fall back to CPU libxc silently)
+        xc_eval_mode, xc_gpu_prec = _resolve_xc_eval(xc_eval, gpu_xc, self.xc_code, self.xctype)
         buf_exc = buf_vrho = buf_vsigma = buf_rho64 = buf_wv64 = None
         exc_host = rho64_host = wv64_host = None
         xc_extra = {}
@@ -1293,7 +1289,7 @@ class XCGridPlan:
         natoms = self.mol.natm
         if pure_gto_box:
             ao_eval = None
-            c2s = np.ascontiguousarray(self.mol.cart2sph_coeff(normalized='sp'), dtype=np.float32)
+            c2s = mol_c2s(self.mol)
             ncart = int(c2s.shape[0])
             atom_ao0 = np.zeros(natoms, dtype=np.int32)
             atom_nao = np.zeros(natoms, dtype=np.int32)
@@ -1311,6 +1307,10 @@ class XCGridPlan:
             raise NotImplementedError(f'On-the-fly kernels support ncart<=1024; got ncart={ncart}')
         tc = get_active_tile_config()
         NPTILE, NATILE, WGS_VMAT = tc.NPTILE, tc.NATILE, tc.WGS_VMAT
+        if rho_mode not in _BOX_MODES or vmat_mode not in _BOX_MODES:  # atom-block kernels have fixed-size __local arrays
+            nsh = int(np.diff(ao_eval.plan.atom_radial_offset).max())
+            if int(atom_nao.max()) > tc.MAX_AO_ATOM or nsh > tc.MAX_SHELL:
+                raise NotImplementedError(f'rho_mode={rho_mode!r}/vmat_mode={vmat_mode!r} require <={tc.MAX_AO_ATOM} Cartesian AOs and <={tc.MAX_SHELL} radial shells per atom; got {int(atom_nao.max())} and {nsh}. Use the box_gemm* profiles.')
         use_pair = (NATILE == 1)
         n_iTiles = round_up(natoms, NATILE) // NATILE
         if rho_mode in _BOX_MODES:
@@ -1519,13 +1519,8 @@ class XCGridPlan:
         weight32 = self.grids.weights.astype(np.float32)
         buf_weight = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, ngrids * fbytes, weight32)
         buf_weight64 = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, ngrids * dbytes, self.grids.weights)
-        try:
-            xc_eval_mode, xc_gpu_prec = _resolve_xc_eval(xc_eval, gpu_xc, self.xc_code, self.xctype)
-        except ValueError:
-            if xc_eval == 'gpu':
-                xc_eval_mode, xc_gpu_prec = 'cpu', None
-            else:
-                raise
+        # Fail fast: non-PBE functionals need an explicit xc_eval='cpu' (used to fall back to CPU libxc silently)
+        xc_eval_mode, xc_gpu_prec = _resolve_xc_eval(xc_eval, gpu_xc, self.xc_code, self.xctype)
         xc_gpu_bufs = _alloc_xc_gpu_bufs(self.ctx, ngrids, xc_gpu_prec) if xc_eval_mode == 'gpu' else {}
         if rho_mode in _GTO_BOX_MODES:
             k_rho = cl.Kernel(box_prg, rho_knl)
@@ -1811,6 +1806,7 @@ class XCGridPlan:
 
 
 _xc_plan_cache = {}
+MAX_CACHED_PLANS = 2  # each plan pins ~100+ MB VRAM; an MD loop makes a new mol/grids (=new key) every step
 
 
 def get_xc_grid_plan(mol, grids, xc_code, blk=8192):
@@ -1818,6 +1814,9 @@ def get_xc_grid_plan(mol, grids, xc_code, blk=8192):
     plan = _xc_plan_cache.get(key)
     if plan is not None and plan.nao == mol.nao_nr() and plan.ngrids == grids.coords.shape[0]:
         return plan
+    # Drop (not release) the oldest plans: a plan still held by some mf stays valid, otherwise refcounting frees its buffers.
+    while len(_xc_plan_cache) >= MAX_CACHED_PLANS:
+        _xc_plan_cache.pop(next(iter(_xc_plan_cache)))
     plan = XCGridPlan(mol, grids, xc_code, blk=blk)
     _xc_plan_cache[key] = plan
     return plan

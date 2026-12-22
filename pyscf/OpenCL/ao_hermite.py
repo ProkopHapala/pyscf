@@ -2,7 +2,7 @@ import numpy as np
 import pyopencl as cl
 
 from . import get_ctx, get_queue, get_prg, round_up
-from .radial_hermite import MappedHermiteRadialBasis
+from .radial_hermite import MappedHermiteRadialBasis, mol_c2s
 from .tile_config import get_active_tile_config
 from .xc_grid import _knl, matmul_gpu_buf
 
@@ -36,7 +36,7 @@ class OpenCLAOHermiteEvaluator:
         self.buf_radial_atom = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, self.radial_atom.nbytes, self.radial_atom)
         self.buf_atom_radial_offset = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, self.atom_radial_offset.nbytes, self.atom_radial_offset)
         self.buf_atom_radial_list = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, self.atom_radial_list.nbytes, self.atom_radial_list)
-        self.c2s = np.ascontiguousarray(mol.cart2sph_coeff(normalized='sp'), dtype=np.float32)
+        self.c2s = mol_c2s(mol)
         self.buf_c2s = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, self.c2s.nbytes, self.c2s)
         self.ngrid_alloc = 0
         self.buf_coords = None

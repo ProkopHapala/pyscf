@@ -8,6 +8,13 @@ ANG = nist.BOHR
 SP_CART_FACTOR = {0: 0.282094791773878143, 1: 0.488602511902919921}
 
 
+def mol_c2s(mol):
+    '''(ncart, nao) float32 transform from kernel Cartesian AOs to mol AOs; identity when mol.cart.'''
+    if mol.cart:
+        return np.eye(mol.nao_nr(), dtype=np.float32)
+    return np.ascontiguousarray(mol.cart2sph_coeff(normalized='sp'), dtype=np.float32)
+
+
 def cart_powers(lmax):
     rows = []
     offs = [0]
@@ -207,7 +214,7 @@ class MappedHermiteRadialBasis:
         return out
 
     def eval_sph(self, coords):
-        return self.eval_cart(coords).dot(self.mol.cart2sph_coeff(normalized='sp').astype(np.float32))
+        return self.eval_cart(coords).dot(mol_c2s(self.mol))
 
 
 def build_radial_on_grid(plan, coords):

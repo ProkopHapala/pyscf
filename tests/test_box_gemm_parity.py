@@ -1,0 +1,115 @@
+"""GPU box-GEMM XC vs CPU NumInt (FP64) on the same grid.
+
+  PYTHONPATH=$PWD OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 python3 -m pytest tests/test_box_gemm_parity.py -v
+"""
+import os
+import numpy as np
+import pytest
+from pyscf import dft, gto
+
+pytest.importorskip('pyopencl')
+from pyscf.OpenCL import xc_grid
+from pyscf.OpenCL.box_gemm import build_grids_gpu
+from pyscf.OpenCL.gpu_profiles import apply_gpu_profile, get_profile
+
+BOX = ('production_box_gemm', 'production_box_gemm_gto', 'production_box_gemm_gto_exact')
+H2O = 'O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587'
+H2S = 'S 0 0 0; H 0 0.97 0.93; H 0 -0.97 0.93'
+BENZENE = os.path.join(os.path.dirname(__file__), '..', 'data', 'xyz', 'benzene.xyz')
+CASES = {
+    'h2o_631g': (H2O, '6-31g', False), 'h2o_dz': (H2O, 'ccpvdz', False), 'h2o_dz_cart': (H2O, 'ccpvdz', True),
+    'h2o_tz_f': (H2O, 'ccpvtz', False), 'h2s_tz_f_cart': (H2S, 'ccpvtz', True), 'benzene_dz': (BENZENE, 'ccpvdz', False),
+}
+_ref = {}
+
+
+def system(name, xc='PBE'):
+    if (name, xc) not in _ref:
+        atom, basis, cart = CASES[name]
+        mol = gto.M(atom=atom, basis=basis, cart=cart, verbose=0)
+        grids = dft.gen_grid.Grids(mol)
+        grids.level = 1
+        grids.build(with_non0tab=True)
+        dm = np.asarray(dft.RKS(mol).get_init_guess(key='minao'))
+        _ref[name, xc] = mol, grids, dm, dft.numint.NumInt().nr_rks(mol, grids, xc, dm)
+    return _ref[name, xc]
+
+
+def setup_plan(profile, mol, grids, xc='PBE', **kw):
+    skw = {**get_profile(profile)['setup_kw'], **kw}
+    skw.pop('splitk_wgs', None)
+    return xc_grid.setup_xc_grid_gpu(mol, grids, xc, **skw)
+
+
+def check(plan, dm, ref, tol_v=2e-5, tol_e=3e-5):
+    for _ in range(2):  # 2nd call catches stale partial buffers
+        n, e, v = plan.nr_rks_hermite_onthefly(dm)
+        print(f'dN={n - ref[0]:+.2e} dExc={e - ref[1]:+.2e} max|dV|={abs(v - ref[2]).max():.2e}')
+        assert abs(n - ref[0]) < 3e-5
+        assert abs(e - ref[1]) < tol_e
+        assert abs(v - ref[2]).max() < tol_v
+
+
+@pytest.mark.parametrize('profile', BOX)
+@pytest.mark.parametrize('case', CASES)
+def test_parity(case, profile):
+    mol, grids, dm, ref = system(case)
+    check(setup_plan(profile, mol, grids), dm, ref)
+
+
+@pytest.mark.parametrize('profile', ('production_otf', 'production_radial_screened_splitk'))
+def test_cartesian_basis_older_paths(profile):
+    mol, grids, dm, ref = system('h2o_dz_cart')
+    check(setup_plan(profile, mol, grids), dm, ref)
+
+
+@pytest.mark.parametrize('profile', ('production_otf', 'production_radial_screened_splitk'))
+def test_oversized_atom_raises(profile):
+    mol, grids, _, _ = system('h2o_tz_f')
+    with pytest.raises(NotImplementedError, match='Cartesian AOs'):
+        setup_plan(profile, mol, grids)
+
+
+def test_non_pbe_needs_explicit_cpu_xc():
+    mol, grids, dm, ref = system('h2o_dz', 'BLYP')
+    with pytest.raises(ValueError, match='xc_eval'):
+        setup_plan('production_box_gemm_gto', mol, grids, 'BLYP')
+    check(setup_plan('production_box_gemm_gto', mol, grids, 'BLYP', xc_eval='cpu'), dm, ref)
+
+
+def test_plan_cache_is_bounded_and_keeps_held_plans():
+    first = None
+    for i in range(5):
+        mol = gto.M(atom=f'H 0 0 0; F 0 0 {0.9 + 0.01 * i}', basis='6-31g', verbose=0)
+        grids = dft.gen_grid.Grids(mol)
+        grids.level = 0
+        grids.build()
+        plan = setup_plan('production_box_gemm_gto', mol, grids)
+        dm = np.asarray(dft.RKS(mol).get_init_guess(key='minao'))
+        if first is None:
+            first = plan, dm, plan.nr_rks_hermite_onthefly(dm)[1]
+        assert len(xc_grid._xc_plan_cache) <= xc_grid.MAX_CACHED_PLANS
+    assert first[0].nr_rks_hermite_onthefly(first[1])[1] == pytest.approx(first[2], abs=1e-6)
+
+
+def test_gpu_becke_grid():
+    mol, grids, dm, _ = system('benzene_dz')
+    g = dft.gen_grid.Grids(mol)
+    g.level = grids.level
+    build_grids_gpu(g)
+    assert g.coords.shape == grids.coords.shape
+    assert abs(g.coords - grids.coords).max() < 1e-12
+    assert abs(g.weights - grids.weights).max() < 1e-5 * abs(grids.weights).max()
+
+
+def test_scf_converges_with_profile_defaults():
+    mol = system('h2o_dz')[0]
+    e = []
+    for profile in (None, 'production_box_gemm_gto'):
+        mf = dft.RKS(mol, xc='PBE').density_fit()
+        mf.grids.level = 1
+        if profile:
+            apply_gpu_profile(mf, profile)
+        e.append(mf.kernel())
+        assert mf.converged
+    assert abs(e[0] - e[1]) < 1e-5

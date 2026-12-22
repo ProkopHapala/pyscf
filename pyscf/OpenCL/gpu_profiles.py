@@ -166,7 +166,7 @@ GPU_PROFILES = {
         'df_backend': 1,
         'xc_path': 'onthefly',
         'setup_kw': {'xc_eval': 'gpu', 'gpu_xc': 'auto', 'rho_mode': 'box_gemm', 'vmat_mode': 'box_gemm', 'vmat_grid_splits': 256},
-        'scf_kw': {'conv_tol': 1e-8, 'conv_tol_grad': 1e-5, 'overlap_j_xc': True},
+        'scf_kw': {'conv_tol': 1e-6, 'conv_tol_grad': 1e-5, 'overlap_j_xc': True},
         'accuracy': {
             'vxc_max_vs_cpu': '~1e-6 (physical DM), ~3e-5 (random DM)',
             'energy_note': 'Kernels: box_gemm.cl (rho_gga_box_gemm + vmat_gga_box_gemm) + reduce_split_vmat',
@@ -180,7 +180,7 @@ GPU_PROFILES = {
         'df_backend': 1,
         'xc_path': 'onthefly',
         'setup_kw': {'xc_eval': 'gpu', 'gpu_xc': 'auto', 'rho_mode': 'box_gemm_gto', 'vmat_mode': 'box_gemm_gto', 'vmat_grid_splits': 256},
-        'scf_kw': {'conv_tol': 1e-8, 'conv_tol_grad': 1e-5, 'overlap_j_xc': True},
+        'scf_kw': {'conv_tol': 1e-6, 'conv_tol_grad': 1e-5, 'overlap_j_xc': True},
         'accuracy': {
             'vxc_max_vs_cpu': 'expected ~1e-6 (f32 machine precision; verify native_exp2 parity)',
             'energy_note': 'Kernels: box_gemm.cl (-DGTO_FAST_EXP=1) + reduce_split_vmat; skips Hermite setup.',
@@ -194,7 +194,7 @@ GPU_PROFILES = {
         'df_backend': 1,
         'xc_path': 'onthefly',
         'setup_kw': {'xc_eval': 'gpu', 'gpu_xc': 'auto', 'rho_mode': 'box_gemm_gto_exact', 'vmat_mode': 'box_gemm_gto_exact', 'vmat_grid_splits': 256},
-        'scf_kw': {'conv_tol': 1e-8, 'conv_tol_grad': 1e-5, 'overlap_j_xc': True},
+        'scf_kw': {'conv_tol': 1e-6, 'conv_tol_grad': 1e-5, 'overlap_j_xc': True},
         'accuracy': {
             'vxc_max_vs_cpu': '~1e-6 (exact f32 exp2)',
             'energy_note': 'Kernels: box_gemm.cl (exp2) + reduce_split_vmat.',
@@ -537,7 +537,7 @@ def _ensure_splitk_tile_config(setup_kw, quiet=True):
 
 
 def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
-                      df_storage=None, require_df_incore=False, df_build_mode=None):
+                      df_storage=None, require_df_incore=False, df_build_mode=None, xc_eval=None):
     '''Configure mf and prepare invariant XC/DF state before SCF.
 
     With ``setup=True``, grids, GPU XC state, DF tensors, and GPU DF-J
@@ -548,6 +548,8 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
     :func:`prepare_df_for_scf` (see ``doc/df_storage_and_benchmark_hygiene.md``).
     ``df_build_mode`` overrides profile / env: ``full`` (reference) or
     ``compact_gpu``. Profile key ``df_build_mode`` is used when this arg is None.
+    ``xc_eval='cpu'`` overrides the profile: rho/vmat on GPU, functional by CPU
+    libxc. Required for anything but PBE.
     '''
     prof = get_profile(name)
     mf.backend = prof['mf_backend']
@@ -567,6 +569,8 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
         mol = mf.mol
         mf.initialize_grids(mol, dm)
         setup_kw = dict(prof.get('setup_kw', {}))
+        if xc_eval is not None:
+            setup_kw['xc_eval'] = xc_eval
         gpu_xc = setup_kw.pop('gpu_xc', 'auto')
         _ensure_splitk_tile_config(setup_kw)
         if xc_path == 'precomputed':

@@ -7,7 +7,7 @@ Measures EVERYTHING required for an MD step or geometry scan step:
      - 1e integrals (S overlap + T + V_nuc = get_hcore / get_ovlp)
      - DF cderi build (with_df.build(), timed with df_threads)
      - XC GPU setup (compile/Hermite/GTO + screening CSR + buffer upload)
-  2. SCF loop (full convergence at conv_tol=1e-8, conv_tol_grad=1e-5):
+  2. SCF loop (conv_tol from --conv-tol or the profile, conv_tol_grad=1e-5):
      - Total SCF wall, cycle count, converged flag, |dE| vs CPU ref
      - Per-cycle mean breakdown: get_veff (XC + DF J), diag/eig, DIIS/other
   3. Simulated 2nd MD step (warm OpenCL compile cache, perturbed geometry + warm dm0):
@@ -118,7 +118,7 @@ def project_dm0_from_mo(mo_coeff, mo_occ, s_new):
 
 
 def run_one_step(mol, profile, grid_level, df_threads, dm0=None, mo_prev=None, reset_cl=True,
-                 e_ref=None, gpu_grids=False, scf_threads=1):
+                 e_ref=None, gpu_grids=False, scf_threads=1, conv_tol=None):
     from pyscf.OpenCL import init_device, reset_opencl
     from pyscf.OpenCL.gpu_profiles import apply_gpu_profile, prepare_df_for_scf
     from pyscf.OpenCL.xc_grid import clear_xc_plan_cache
@@ -170,6 +170,9 @@ def run_one_step(mol, profile, grid_level, df_threads, dm0=None, mo_prev=None, r
         # DF already prepared above; set setup=True to run XC plan setup only
         apply_gpu_profile(mf, profile, setup=True, df_storage='incore')
     t_xc_setup = (time.perf_counter() - t0) * 1e3
+
+    if conv_tol is not None:
+        mf.conv_tol = conv_tol  # after apply_gpu_profile, which sets the profile default
 
     # Stage 5: Full SCF loop
     lib.num_threads(scf_threads)
@@ -227,6 +230,7 @@ def main():
     ap.add_argument('--grid-level', type=int, default=2)
     ap.add_argument('--df-threads', type=int, default=4)
     ap.add_argument('--scf-threads', type=int, default=1)
+    ap.add_argument('--conv-tol', type=float, default=None, help='Override conv_tol for all runs (default: 1e-8 CPU, profile value on GPU)')
     ap.add_argument('--gpu-grids', action='store_true', help='Use GPU OpenCL Becke partition for grids.build on GPU profiles')
     ap.add_argument('--project-dm0', action='store_true', help='Project step-1 MOs under S_new for idempotent MD2 initial guess')
     ap.add_argument('--profiles', nargs='+', default=list(DEFAULT_PROFILES))
@@ -245,7 +249,7 @@ def main():
     e_ref2 = None
     for prof in args.profiles:
         r1 = run_one_step(mol1, prof, args.grid_level, args.df_threads, dm0=None, reset_cl=True,
-                          e_ref=e_ref1, gpu_grids=args.gpu_grids, scf_threads=args.scf_threads)
+                          e_ref=e_ref1, gpu_grids=args.gpu_grids, scf_threads=args.scf_threads, conv_tol=args.conv_tol)
         if prof == 'cpu_reference':
             e_ref1 = r1['e_tot']
         print_row(f'{prof} [step1]', r1)
@@ -253,7 +257,7 @@ def main():
             r2 = run_one_step(mol2, prof, args.grid_level, args.df_threads,
                               dm0=None if args.project_dm0 else r1['dm'],
                               mo_prev=r1['mo'] if args.project_dm0 else None,
-                              reset_cl=False, e_ref=e_ref2, gpu_grids=args.gpu_grids, scf_threads=args.scf_threads)
+                              reset_cl=False, e_ref=e_ref2, gpu_grids=args.gpu_grids, scf_threads=args.scf_threads, conv_tol=args.conv_tol)
             if prof == 'cpu_reference':
                 e_ref2 = r2['e_tot']
             print_row(f'{prof} [MD2  ]', r2)

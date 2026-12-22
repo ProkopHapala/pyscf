@@ -13,8 +13,8 @@ from pyscf.OpenCL.gpu_profiles import get_profile
 from bench_md_scf_cycle import read_xyz
 
 
-def make_plan(profile, mol, grids):
-    kw = dict(get_profile(profile)['setup_kw'])
+def make_plan(profile, mol, grids, **kw_extra):
+    kw = {**get_profile(profile)['setup_kw'], **kw_extra}
     kw.pop('splitk_wgs', None)
     return xc_grid.setup_xc_grid_gpu(mol, grids, 'PBE', **kw)
 
@@ -27,6 +27,7 @@ def main():
     ap.add_argument('--rounds', type=int, default=4)
     ap.add_argument('--calls', type=int, default=8)
     ap.add_argument('--profiles', nargs='+', default=['production_box_gemm', 'production_box_gemm_gto'])
+    ap.add_argument('--phi-cache-mb', type=int, default=512, help='box_gemm* only; 0 = evaluate AOs on the fly')
     args = ap.parse_args()
     lib.num_threads(4)
     mol = gto.M(atom=read_xyz(args.mol), basis=args.basis, verbose=0)
@@ -41,7 +42,7 @@ def main():
     for _ in range(args.rounds):
         for p in args.profiles:
             xc_grid.clear_xc_plan_cache()  # profiles share the (mol, grids) cache key
-            plan = make_plan(p, mol, grids)
+            plan = make_plan(p, mol, grids, phi_cache_mb=args.phi_cache_mb)
             for _ in range(4):
                 plan.nr_rks_hermite_onthefly(dm)
             for _ in range(args.calls):

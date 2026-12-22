@@ -23,18 +23,20 @@ SP_CART_FACTOR = {0: 0.282094791773878143, 1: 0.488602511902919921}
 LOG2E = 1.0 / np.log(2.0)
 
 
-def get_box_gemm_prg(ctx=None, gto_fast_exp=True):
+def get_box_gemm_prg(ctx=None, gto_fast_exp=True, phi_cache=False):
     import pyopencl as cl
     from . import get_ctx
     if ctx is None:
         ctx = get_ctx()
-    key = (id(ctx), bool(gto_fast_exp))
+    key = (id(ctx), bool(gto_fast_exp), bool(phi_cache))
     prg = _box_prg_cache.get(key)
     if prg is not None:
         return prg
     with open(_BOX_GEMM_CL, 'r') as f:
         src = f.read()
     opts = '-DGTO_FAST_EXP=1' if gto_fast_exp else ''
+    if phi_cache:
+        opts += ' -DPHI_CACHE=1'
     if 'NVIDIA' in ctx.devices[0].vendor.upper():
         opts = (opts + ' -cl-nv-maxrregcount=64').strip()
     prg = cl.Program(ctx, src).build(options=opts)

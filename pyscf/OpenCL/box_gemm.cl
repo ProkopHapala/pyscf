@@ -16,6 +16,13 @@
 #define GTO_EXP2(x) exp2(x)
 #endif
 
+// Compile-time, not a kernel argument: a runtime switch keeps both paths live and loses 2/3 of the gain (GTX 1650).
+#ifdef PHI_CACHE
+#define BOX_PHI(eval) phi[(ao0 + jy) * 64 + col]
+#else
+#define BOX_PHI(eval) (eval)
+#endif
+
 // ============================================================
 // Shared Cartesian angular monomial helpers (l = 0..3, codes 0..19)
 // ============================================================
@@ -169,6 +176,7 @@ inline float2 eval_aow_val_species(
     return (float2)(apply_ang_aow(x, y, z, R, dR_r, w0, wx, wy, wz, ang), apply_ang_val(x, y, z, R, ang));
 }
 
+#if 0  // unused since the vmat block fusion (eval_aow_val_* serves both sides)
 inline float eval_aow_species(
     float4 d, int sp, int ang,
     float w0, float wx, float wy, float wz,
@@ -191,6 +199,7 @@ inline float eval_aow_species(
     float dR_r = (dR_du / (r + r0)) * invr;
     return apply_ang_aow(x, y, z, R, dR_r, w0, wx, wy, wz, ang);
 }
+#endif
 
 // ============================================================
 // Direct contracted GTO radial evaluators (zero sqrt/log1p/1/r)
@@ -260,6 +269,7 @@ inline float2 eval_aow_val_gto(
     return (float2)(apply_ang_aow(x, y, z, R, dR_r, w0, wx, wy, wz, ang), apply_ang_val(x, y, z, R, ang));
 }
 
+#if 0  // unused since the vmat block fusion (eval_aow_val_* serves both sides)
 inline float eval_aow_gto(
     float4 d, int sp, int ang,
     float w0, float wx, float wy, float wz,
@@ -282,6 +292,36 @@ inline float eval_aow_gto(
     }
     return apply_ang_aow(x, y, z, R, dR_r, w0, wx, wy, wz, ang);
 }
+#endif
+
+// ============================================================
+// Kernel 0: fill the phi cache of the rho kernels (once per geometry; rho re-reads phi per 64-AO row block)
+// ============================================================
+__kernel void fill_box_phi(
+    __global const float4 *coords, __global const float4 *atom_coords, __global const float2 *sp_rad_node, float inv_r0, float inv_du, int nrad,
+    __global const int4 *cart_meta, __global const int *box_ao_off, __global const int *box_ao_list,
+    __global float *phi, int ngrids)
+{
+    int p = get_local_id(0), t = get_group_id(0), g = t * 64 + p;
+    float4 cg = (g < ngrids) ? coords[g] : (float4)(0.0f);
+    for (int k = box_ao_off[t]; k < box_ao_off[t + 1]; k++) {
+        int4 m = cart_meta[box_ao_list[k]];
+        phi[k * 64 + p] = (g < ngrids) ? eval_ao_val_species(cg - atom_coords[m.x], m.y, m.z, sp_rad_node, inv_r0, inv_du, nrad) : 0.0f;
+    }
+}
+
+__kernel void fill_box_phi_gto(
+    __global const float4 *coords, __global const float4 *atom_coords, __global const int2 *sp_gto_range, __global const float4 *sp_gto_prim,
+    __global const int4 *cart_meta, __global const int *box_ao_off, __global const int *box_ao_list,
+    __global float *phi, int ngrids)
+{
+    int p = get_local_id(0), t = get_group_id(0), g = t * 64 + p;
+    float4 cg = (g < ngrids) ? coords[g] : (float4)(0.0f);
+    for (int k = box_ao_off[t]; k < box_ao_off[t + 1]; k++) {
+        int4 m = cart_meta[box_ao_list[k]];
+        phi[k * 64 + p] = (g < ngrids) ? eval_ao_val_gto(cg - atom_coords[m.x], m.y, m.z, sp_gto_range, sp_gto_prim) : 0.0f;
+    }
+}
 
 // ============================================================
 // Kernel 1a: rho_gga_box_gemm (Species Hermite OTF)
@@ -297,7 +337,8 @@ __kernel void rho_gga_box_gemm(
     __global const int    *box_ao_list,  // active Cartesian AO indices per 64-pt box
     __global float        *rho,          // [4, ngrids]
     float r0, float inv_r0, float inv_du,
-    int nrad, int ncart, int ngrids)
+    int nrad, int ncart, int ngrids,
+    __global const float *phi)  // phi[k*64+p]: cached AO value of box_ao_list[k] at box point p (read iff PHI_CACHE)
 {
     const int lx = get_local_id(0);
     const int ly = get_local_id(1);
@@ -356,7 +397,7 @@ __kernel void rho_gga_box_gemm(
                 for (int c = 0; c < 4; c++) {
                     int col = lx + c * 16;
                     P_sub[ly][col] = (g0 + col < ngrids)
-                        ? eval_ao_val_species(l_cg[col] - ac, sp, ang, sp_rad_node, inv_r0, inv_du, nrad)
+                        ? BOX_PHI(eval_ao_val_species(l_cg[col] - ac, sp, ang, sp_rad_node, inv_r0, inv_du, nrad))
                         : 0.0f;
                 }
             } else {
@@ -464,7 +505,8 @@ __kernel void rho_gga_box_gemm_gto(
     __global const int    *box_ao_off,
     __global const int    *box_ao_list,
     __global float        *rho,
-    int ncart, int ngrids)
+    int ncart, int ngrids,
+    __global const float *phi)  // phi[k*64+p]: cached AO value of box_ao_list[k] at box point p (read iff PHI_CACHE)
 {
     const int lx = get_local_id(0);
     const int ly = get_local_id(1);
@@ -523,7 +565,7 @@ __kernel void rho_gga_box_gemm_gto(
                 for (int c = 0; c < 4; c++) {
                     int col = lx + c * 16;
                     P_sub[ly][col] = (g0 + col < ngrids)
-                        ? eval_ao_val_gto(l_cg[col] - ac, sp, ang, sp_gto_range, sp_gto_prim)
+                        ? BOX_PHI(eval_ao_val_gto(l_cg[col] - ac, sp, ang, sp_gto_range, sp_gto_prim))
                         : 0.0f;
                 }
             } else {

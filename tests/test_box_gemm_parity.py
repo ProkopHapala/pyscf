@@ -57,6 +57,17 @@ def test_parity(case, profile):
     check(setup_plan(profile, mol, grids), dm, ref)
 
 
+@pytest.mark.parametrize('profile', BOX)
+def test_phi_cache_gives_identical_result(profile):
+    mol, grids, dm, _ = system('benzene_dz')
+    out = []
+    for mb in (512, 0):
+        plan = setup_plan(profile, mol, grids, phi_cache_mb=mb)
+        assert (plan.otf['phi_cache_bytes'] > 0) == (mb > 0)
+        out.append(plan.nr_rks_hermite_onthefly(dm)[2])
+    assert abs(out[0] - out[1]).max() < 1e-7
+
+
 @pytest.mark.parametrize('profile', ('production_otf', 'production_radial_screened_splitk'))
 def test_cartesian_basis_older_paths(profile):
     mol, grids, dm, ref = system('h2o_dz_cart')

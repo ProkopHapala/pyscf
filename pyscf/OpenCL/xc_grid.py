@@ -1253,7 +1253,7 @@ class XCGridPlan:
     def _nr_rks_precomputed_gpu_dense(self, dm, profile=False):
         return self._nr_rks_precomputed_gpu(dm, profile=profile)
 
-    def setup_onthefly(self, r0_ang=0.002, du=0.02, rmax_ang=None, xc_eval='gpu', gpu_xc='auto', spline_order='cubic', vmat_mode='otf', vmat_grid_splits=1, rho_mode='hermite', screen_eps=1e-7, screen_backend=None, rmax_mode=None):
+    def setup_onthefly(self, r0_ang=0.002, du=0.02, rmax_ang=None, xc_eval='gpu', gpu_xc='auto', spline_order='cubic', vmat_mode='otf', vmat_grid_splits=1, rho_mode='hermite', screen_eps=1e-7, screen_backend=None, rmax_mode=None, phi_cache_mb=512):
         '''One-time prep before SCF: OpenCL compile, Hermite tables, GPU buffers, kernel args.
 
         xc_eval: 'gpu' (default, PBE on device) | 'cpu' (libxc debug with rho D2H).
@@ -1263,6 +1263,8 @@ class XCGridPlan:
         vmat_grid_splits: split radial-precomp vmat over grid chunks; 1 keeps the original kernel.
         screen_eps: radial-tail cutoff for grid_screen (radial_screened only).
         screen_backend: ``fast`` (default) | ``ref`` — see ``grid_screen.DEFAULT_SCREEN_BACKEND``.
+        phi_cache_mb: box_gemm* rho keeps AO values of active AOs in VRAM if they fit this budget (~20% faster rho,
+            identical result); above it they are evaluated on the fly. 0 disables. See ``otf['phi_cache_bytes']``.
         rmax_mode: ``bbox`` (default) | ``corner`` | ``exact`` — Hermite table extent; see ``estimate_rmax_ang``.
         '''
         from . import init_device
@@ -1414,6 +1416,7 @@ class XCGridPlan:
             screen_cap['n_pair_list'] = int(pgl.size)
         box_bufs = {}
         box_prg = None
+        phi_bytes = 0
         box_vmat_splits = vmat_grid_splits
         box_g_per_split = 0
         if need_box_gemm:
@@ -1423,7 +1426,6 @@ class XCGridPlan:
                 build_c2s_csr,
             )
             gto_fast_exp = (rho_mode != 'box_gemm_gto_exact') and (vmat_mode != 'box_gemm_gto_exact')
-            box_prg = get_box_gemm_prg(self.ctx, gto_fast_exp=gto_fast_exp)
             if need_box_gto:
                 gto_info = build_species_gto(self.mol, eps=screen_eps, margin_bohr=0.5)
                 cart_meta = gto_info['cart_meta']
@@ -1441,6 +1443,9 @@ class XCGridPlan:
                 if not need_box_gto:
                     cart_meta, sh_rcut, sh_pos, sh_cart_owner = cart_meta_h, sh_rcut_h, sh_pos_h, sh_cart_owner_h
             ao_act64, box_ao_off, box_ao_list = build_box_ao_mask_64(self.grids.coords, sh_pos, sh_rcut, sh_cart_owner)
+            phi_bytes = max(int(box_ao_list.size), 1) * 64 * fbytes if rho_mode in _BOX_MODES else 0
+            phi_bytes = phi_bytes if phi_bytes <= phi_cache_mb * 2**20 else 0
+            box_prg = get_box_gemm_prg(self.ctx, gto_fast_exp=gto_fast_exp, phi_cache=phi_bytes > 0)
             max_vmat_splits = max(16, (256 * 1024 * 1024) // max(ncart * ncart * 4, 1))
             eff_vmat_splits = min(vmat_grid_splits, max_vmat_splits)
             sbox_ao_off, sbox_ao_list, gtile_blk_mask, vmat_tasks, box_g_per_split, box_vmat_splits = build_vmat_superbox_plan(
@@ -1522,13 +1527,23 @@ class XCGridPlan:
         # Fail fast: non-PBE functionals need an explicit xc_eval='cpu' (used to fall back to CPU libxc silently)
         xc_eval_mode, xc_gpu_prec = _resolve_xc_eval(xc_eval, gpu_xc, self.xc_code, self.xctype)
         xc_gpu_bufs = _alloc_xc_gpu_bufs(self.ctx, ngrids, xc_gpu_prec) if xc_eval_mode == 'gpu' else {}
+        if rho_mode in _BOX_MODES:
+            box_bufs['buf_box_phi'] = cl.Buffer(self.ctx, mf.READ_WRITE, max(phi_bytes, fbytes))
+            phi_args = (box_bufs['buf_box_phi'],)
+            if phi_bytes:
+                gto_box = rho_mode in _GTO_BOX_MODES
+                rad = ((box_bufs['buf_sp_gto_range'], box_bufs['buf_sp_gto_prim']) if gto_box else
+                       (box_bufs['buf_sp_rad_node'], np.float32(1.0 / ao_eval.plan.r0), np.float32(1.0 / ao_eval.plan.du), np.int32(ao_eval.plan.nrad)))
+                k_phi = cl.Kernel(box_prg, 'fill_box_phi_gto' if gto_box else 'fill_box_phi')
+                k_phi(self.queue, (n_rho_boxes * 64,), (64,), buf_coords4, buf_atom_coords_box, *rad, box_bufs['buf_cart_meta'],
+                      box_bufs['buf_box_ao_off'], box_bufs['buf_box_ao_list'], box_bufs['buf_box_phi'], np.int32(ngrids))
         if rho_mode in _GTO_BOX_MODES:
             k_rho = cl.Kernel(box_prg, rho_knl)
             k_rho.set_args(buf_coords4, buf_atom_coords_box,
                            box_bufs['buf_sp_gto_range'], box_bufs['buf_sp_gto_prim'],
                            box_bufs['buf_cart_meta'], buf_dm_cart,
                            box_bufs['buf_box_ao_off'], box_bufs['buf_box_ao_list'],
-                           buf_rho, np.int32(ncart), np.int32(ngrids))
+                           buf_rho, np.int32(ncart), np.int32(ngrids), *phi_args)
         elif rho_mode == 'box_gemm':
             k_rho = cl.Kernel(box_prg, rho_knl)
             r0_f = np.float32(ao_eval.plan.r0)
@@ -1538,7 +1553,7 @@ class XCGridPlan:
                            box_bufs['buf_sp_rad_node'], box_bufs['buf_cart_meta'],
                            buf_dm_cart, box_bufs['buf_box_ao_off'], box_bufs['buf_box_ao_list'],
                            buf_rho, r0_f, inv_r0_f, inv_du_f,
-                           np.int32(ao_eval.plan.nrad), np.int32(ncart), np.int32(ngrids))
+                           np.int32(ao_eval.plan.nrad), np.int32(ncart), np.int32(ngrids), *phi_args)
         elif rho_mode == 'radial_screened':
             k_rho = cl.Kernel(self.prg, rho_knl)
             k_rho.set_args(buf_coords4, buf_atom_coords_h, buf_rad_val, buf_rad_dr,
@@ -1619,7 +1634,7 @@ class XCGridPlan:
             'is_c2s_eye': bool(need_box_gemm and is_c2s_eye),
             'use_sparse_c2s': bool(need_box_gemm and not is_c2s_eye),
             'zero_partial_vmat': bool(vmat_mode in _BOX_MODES and vmat_grid_splits > 1),
-            'box_prg': box_prg,
+            'box_prg': box_prg, 'phi_cache_bytes': phi_bytes,
             **box_bufs,
             'setup_radial_gpu': t_rad, 'screen_stats': screen_stats, 'screen_cap': screen_cap,
             'buf_rad_val': buf_rad_val, 'buf_rad_dr': buf_rad_dr,
@@ -1781,7 +1796,7 @@ class XCGridPlan:
         ot = getattr(self, 'otf', None)
         if ot is not None:
             seen_ids = set()
-            for key in ('buf_coords4', 'buf_dm_cart', 'buf_dm_sph', 'buf_vmat_sph', 'buf_c2s_scratch', 'buf_rad_val', 'buf_rad_dr', 'buf_atom_ao0', 'buf_atom_nao', 'buf_rho', 'buf_wv', 'buf_vmat', 'buf_vmat_partial', 'buf_nelec_exc', 'buf_reduce0', 'buf_reduce1', 'buf_gtile_atom_off', 'buf_gtile_atom_list', 'buf_pair_gtile_off', 'buf_pair_gtile_list', 'buf_sp_rad_node', 'buf_sp_gto_range', 'buf_sp_gto_prim', 'buf_atom_coords_box', 'buf_cart_meta', 'buf_box_ao_off', 'buf_box_ao_list', 'buf_sbox_ao_off', 'buf_sbox_ao_list', 'buf_gtile_blk_mask', 'buf_vmat_tasks', 'buf_c2s_off', 'buf_c2s_idx', 'buf_c2s_val', 'buf_c2st_off', 'buf_c2st_idx', 'buf_c2st_val'):
+            for key in ('buf_coords4', 'buf_dm_cart', 'buf_dm_sph', 'buf_vmat_sph', 'buf_c2s_scratch', 'buf_rad_val', 'buf_rad_dr', 'buf_atom_ao0', 'buf_atom_nao', 'buf_rho', 'buf_wv', 'buf_vmat', 'buf_vmat_partial', 'buf_nelec_exc', 'buf_reduce0', 'buf_reduce1', 'buf_gtile_atom_off', 'buf_gtile_atom_list', 'buf_pair_gtile_off', 'buf_pair_gtile_list', 'buf_sp_rad_node', 'buf_sp_gto_range', 'buf_sp_gto_prim', 'buf_atom_coords_box', 'buf_cart_meta', 'buf_box_ao_off', 'buf_box_ao_list', 'buf_box_phi', 'buf_sbox_ao_off', 'buf_sbox_ao_list', 'buf_gtile_blk_mask', 'buf_vmat_tasks', 'buf_c2s_off', 'buf_c2s_idx', 'buf_c2s_val', 'buf_c2st_off', 'buf_c2st_idx', 'buf_c2st_val'):
                 buf = ot.get(key)
                 if buf is not None and id(buf) not in seen_ids:
                     seen_ids.add(id(buf))

@@ -1,20 +1,14 @@
 #!/bin/bash
-# Quick build of libsmalldft.so (no full PySCF cmake required).
+# Quick rebuild of libsmalldft.so only (needs libnp_helper.so from the pyscf/lib cmake build).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC_DIR="$ROOT/smalldft"
 OUT="$ROOT/libsmalldft.so"
 INC="$ROOT"
-# Fallback: pip-installed np_helper for linking
-for d in "$HOME/.local/lib/python"*/site-packages/pyscf/lib \
-         /usr/local/lib/python*/site-packages/pyscf/lib; do
-    if [[ -f "$d/libnp_helper.so" ]]; then
-        LIBDIR="$d"
-        break
-    fi
-done
-if [[ -z "${LIBDIR:-}" ]]; then
-    echo "libnp_helper.so not found; build pyscf/lib first or set LIBDIR" >&2
+# Link against the np_helper built from this repo, never the pip install (build pyscf/lib with cmake first)
+LIBDIR="${LIBDIR:-$ROOT}"
+if [[ ! -f "$LIBDIR/libnp_helper.so" ]]; then
+    echo "$LIBDIR/libnp_helper.so not found; build pyscf/lib first: cmake -S pyscf/lib -B pyscf/lib/build && cmake --build pyscf/lib/build" >&2
     exit 1
 fi
 OPENBLAS=$(ls "$LIBDIR"/libopenblas*.so 2>/dev/null | head -1)

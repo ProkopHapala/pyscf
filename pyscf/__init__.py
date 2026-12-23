@@ -76,6 +76,9 @@ else:
     # taken, an explicit list of extended paths (using environment
     # PYSCF_EXT_PATH) is recommended.
     __path__ = __import__('pkgutil').extend_path(__path__, __name__)
+    # Another complete pyscf (e.g. pip install) is not a plugin. Its modules and old .so files must never fill in for
+    # missing ones here: build the libraries of this repo in pyscf/lib instead.
+    __path__ = __path__[:1] + [p for p in __path__[1:] if not os.path.isfile(os.path.join(p, '__init__.py'))]
     if not all('/site-packages/' in p for p in __path__[1:]):
         sys.stderr.write('pyscf plugins found in \n%s\n'
                          'When PYTHONPATH is set, it is recommended to load '

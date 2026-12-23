@@ -152,11 +152,7 @@ def test_j_only_linear_dependent_auxbasis(monkeypatch):
     assert abs(raw.get_jk(dm, with_k=False)[0] - ref).max() < 1e-8
 
 
-def test_profile_uses_j_only_except_for_hybrids(monkeypatch):
-    # mf.__getattr__ imports all of pyscf for any missing attribute (gradients probe `with_x2c`), incl. cc, whose
-    # libccsdt is absent from some binary installs.  Not needed here, so stub it.
-    import sys, types
-    monkeypatch.setitem(sys.modules, 'pyscf.__all__', types.ModuleType('pyscf.__all__'))
+def test_profile_uses_j_only_except_for_hybrids():
     mol = system('h2o_dz')[0]
     for xc, kw, raw in (('PBE', {}, True), ('PBE0', {'xc_eval': 'cpu'}, False)):
         mf = dft.RKS(mol, xc=xc).density_fit()
@@ -187,3 +183,13 @@ def test_j_only_respects_outcore_request():
     mf = dft.RKS(system('h2o_dz')[0], xc='PBE').density_fit()
     prepare_df_for_scf(mf, storage='outcore', build_mode='j_only')
     assert mf.with_df._j_only is None and mf.with_df.describe_cderi()[0] == 'outcore'
+
+
+def test_no_pip_pyscf_libraries_loaded():
+    import os
+    import pyscf
+    from pyscf import cc, lib  # noqa: F401  (cc loads libccsdt)
+    root = os.path.dirname(pyscf.__file__)
+    libs = {l.split()[-1] for l in open('/proc/self/maps') if '.so' in l and '/pyscf/' in l}
+    assert any(l.endswith('libcgto.so') for l in libs)
+    assert not [l for l in libs if not l.startswith(root)]

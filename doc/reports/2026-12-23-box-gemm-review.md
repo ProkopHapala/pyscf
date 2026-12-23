@@ -111,10 +111,22 @@ The "before" column already uses GPU grids. "Step" is setup + SCF, **without for
 Tried or measured, not adopted:
 
 - **Smaller auxiliary basis** (`def2-universal-jfit`, naux 1558 vs 2284): int3c2e only 479 -> 437 ms, and max|dJ| against exact J grows from 9e-6 to 1.4e-4.
-- **Schwarz-screened int3c2e**: 73-74% of pairs survive at 1e-11..1e-12. At 12 threads 387 -> ~320 ms, plus ~100 ms of Python pair tables, so no net gain yet. The C driver `GTOnr3c_compact_drv` is also missing from the installed `libcgto.so`, so `compact_gpu` cannot run on this install.
+- **Schwarz-screened int3c2e**: 73-74% of pairs survive at 1e-11..1e-12. At 12 threads 387 -> ~320 ms, plus ~100 ms of Python pair tables, so no net gain yet.
 - **Precomputed orthogonalisation for `eigh`**: not faster (6.1 vs 5.5 ms).
 - **CPU-GPU traffic**: all `enqueue_copy` calls together take 9 ms of a 1641 ms SCF. Not a bottleneck.
 
-Profiled PTCDA SCF (1641 ms, 27 XC calls): waiting for GPU kernels 1081 ms, `eigh` 324 ms, DIIS 103 ms, chkfile 37 ms. What is left is the number of cycles (11-14 warm), the XC kernels, `eigh` (12 ms per call here vs 6 ms in isolation, cause unknown) and int3c2e.
+Profiled PTCDA SCF (1641 ms, 27 XC calls): GPU computing rho and the potential matrix 1081 ms (the CPU blocks in `queue.finish()` meanwhile; this is GPU work, not idle time), `eigh` 324 ms, DIIS 103 ms, chkfile 37 ms. What is left is the number of cycles (11-14 warm), the XC kernels, `eigh` (12 ms per call here vs 6 ms in isolation, cause unknown) and int3c2e.
 
-Install problems, present before these changes: `libccsdt` is missing, so `mf.nuc_grad_method().kernel()` fails even on the CPU; `libcvhf.so` lacks `CVHFgrad_j_prescreen` / `CVHFgrad_k_prescreen` (LDA and range-separated DF gradient tests fail). Rebuilding `pyscf/lib` from this repo should fix both. With the `libccsdt` import stubbed, H2O PBE and PBE0 forces from these profiles match the CPU to 1e-4.
+## 8. Libraries: repo only
+
+Sections 1-7 were measured with the C libraries of a pip-installed PySCF **2.11.0** under the Python code of this repo (2.13.1), through a silent fallback. All libraries are now built from `pyscf/lib` (commands in `AGENTS.md`), and `pyscf/__init__.py` no longer adds a pip-installed pyscf to the package path; a missing library raises.
+
+This fixed the forces: `libccsdt` and `CVHFgrad_{j,k}_prescreen` were missing in 2.11.0. All 6 failures in the four `pyscf/df/test` files run are gone (41/41), plus 114/114 in `test_rks` (grad), `test_rhf`, `test_numint`, `test_libxc`. `compact_gpu`'s `GTOnr3c_compact_drv` is available again.
+
+PTCDA 6-31g with the repo libraries (`bench_md_steps.py`): setup 1984 -> 805 ms, step without forces 2975 -> 1855 ms.
+
+GPU time in one PTCDA XC call: 46.1 ms wall, of which 43.7 ms are kernels executing (OpenCL events): potential matrix 26.0, density 16.8, functional ~1.0. Host work and transfers ~0.3 ms.
+
+`eigh` stays at 13-16 ms per call inside the SCF with and without the MKL `LD_PRELOAD` of the shell, so the preload is not the cause of the slowdown.
+
+**Forces dominate the real MD step.** One PTCDA force evaluation takes 12-13 s at 4 threads (11.5 s at 12): `df/grad/rhf.py:get_j` 6.6 s (6.2 s of it derivative int3c2e) and `grad/rks.py:get_vxc` 6.1 s, all on the CPU. Benzene cc-pVDZ forces from the GPU SCF match the CPU to 4.4e-6 Ha/Bohr.

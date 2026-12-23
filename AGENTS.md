@@ -17,9 +17,11 @@ We develop rigorous scientific software where debuggability, physical consistenc
 
 ## Running repo version (not pip-installed)
 
-- Pip-installed pyscf at `~/.local/lib/python3.10/site-packages/pyscf/` (binary `.so` libs)
+- **Never use anything from the pip-installed pyscf** (`~/.local/lib/python3.10/site-packages/pyscf/`, v2.11.0, older than this repo): no `.so`, no headers, no fallback. `pyscf/__init__.py` drops it from the package path, so a missing library fails loudly.
 - Run repo code with: `PYTHONPATH=/home/prokop/git/pyscf python3 script.py`
-- C extensions (`.so`) load from pip install via fallback in `pyscf/lib/misc.py:load_library`; Python code from repo
+- Build all C libraries from this repo (output `pyscf/lib/*.so` + `pyscf/lib/deps/`, gitignored; first configure downloads libcint, libxc, xcfun). Rerun the 2nd command after editing any `.c`:
+  - `cmake -S pyscf/lib -B pyscf/lib/build -DBUILD_MARCH_NATIVE=ON -DBLAS_LIBRARIES=/usr/lib/x86_64-linux-gnu/openblas-pthread/libopenblas.so`
+  - `cmake --build pyscf/lib/build -j8`
 - Control threads: `OMP_NUM_THREADS=1` (or 4). Or in code: `lib.num_threads(n)`
 - Verify which pyscf: `python3 -c "import pyscf; print(pyscf.__file__)"`
 

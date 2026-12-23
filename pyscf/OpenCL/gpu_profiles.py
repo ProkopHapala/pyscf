@@ -26,6 +26,7 @@ Open issues / caveats:
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 
@@ -164,6 +165,8 @@ GPU_PROFILES = {
         'description': 'Spatial-box compact-AO 64x64x16 GEMM + species-deduplicated L1 Hermite OTF + per-shell screening + micro-tile skip + sparse c2s; GPU PBE; CPU DF J.',
         'mf_backend': 2,
         'df_backend': 1,
+        'df_build_mode': 'j_only',
+        'gpu_grids': True,
         'xc_path': 'onthefly',
         'setup_kw': {'xc_eval': 'gpu', 'gpu_xc': 'auto', 'rho_mode': 'box_gemm', 'vmat_mode': 'box_gemm', 'vmat_grid_splits': 256},
         'scf_kw': {'conv_tol': 1e-6, 'conv_tol_grad': 1e-5, 'overlap_j_xc': True},
@@ -178,6 +181,8 @@ GPU_PROFILES = {
         'description': 'Spatial-box compact-AO 64x64x16 GEMM + direct contracted GTO (native_exp2, zero Hermite tables, zero sqrt/log1p/1/r) + micro-tile skip + sparse c2s.',
         'mf_backend': 2,
         'df_backend': 1,
+        'df_build_mode': 'j_only',
+        'gpu_grids': True,
         'xc_path': 'onthefly',
         'setup_kw': {'xc_eval': 'gpu', 'gpu_xc': 'auto', 'rho_mode': 'box_gemm_gto', 'vmat_mode': 'box_gemm_gto', 'vmat_grid_splits': 256},
         'scf_kw': {'conv_tol': 1e-6, 'conv_tol_grad': 1e-5, 'overlap_j_xc': True},
@@ -192,6 +197,8 @@ GPU_PROFILES = {
         'description': 'Same as production_box_gemm_gto but with IEEE exp2() instead of native_exp2() for accuracy A/B.',
         'mf_backend': 2,
         'df_backend': 1,
+        'df_build_mode': 'j_only',
+        'gpu_grids': True,
         'xc_path': 'onthefly',
         'setup_kw': {'xc_eval': 'gpu', 'gpu_xc': 'auto', 'rho_mode': 'box_gemm_gto_exact', 'vmat_mode': 'box_gemm_gto_exact', 'vmat_grid_splits': 256},
         'scf_kw': {'conv_tol': 1e-6, 'conv_tol_grad': 1e-5, 'overlap_j_xc': True},
@@ -413,6 +420,9 @@ def prepare_df_for_scf(mf, storage=None, require_incore=False, build_threads=Non
 
     - ``build_mode='full'`` (default, also ``PYSCF_DF_BUILD_MODE``): reference
       host ``df.build()`` → `_cderi` → GPU upload when ``backend & 2``.
+    - ``build_mode='j_only'``: raw int3c2e + metric factor, no TRSM (``DF.build_j_only``);
+      same J as ``full`` to FP64 rounding, CPU DF-J only. Uses ``full`` instead for hybrids (K needs `_cderi`),
+      ``storage='outcore'``, ``_cderi_to_save`` or an existing `_cderi`.
     - ``build_mode='compact_gpu'``: screened compact FP64 int3c + GPU FP32
       whitening; no host `_cderi`; requires GPU DF-J. J-only.
 
@@ -429,7 +439,7 @@ def prepare_df_for_scf(mf, storage=None, require_incore=False, build_threads=Non
         For ``compact_gpu``, requires a live device-resident compact plan.
     build_threads : int or None
         Temporary OMP/BLAS threads for host DF work only.
-    build_mode : {None, 'full', 'compact_gpu'}
+    build_mode : {None, 'full', 'compact_gpu', 'j_only'}
         ``None`` → env ``PYSCF_DF_BUILD_MODE`` or ``'full'``.
     compact_cutoff, panel_pairs :
         Compact-path Schwarz cutoff and int3c panel width.
@@ -446,10 +456,27 @@ def prepare_df_for_scf(mf, storage=None, require_incore=False, build_threads=Non
     if dfobj is None:
         return mf
     mode = resolve_df_build_mode(build_mode)
+    if mode == 'j_only':
+        if getattr(dfobj, 'backend', 1) & 2:
+            raise ValueError("build_mode='j_only' is CPU DF-J; set with_df.backend=1")
+        want_file = dfobj._cderi_to_save is not None or 'outcore' in (storage, getattr(dfobj, 'storage', 'auto'))
+        if dfobj._cderi is not None or want_file or mf._numint.libxc.is_hybrid_xc(mf.xc):
+            mode = 'full'  # whitened tensor already there, requested on disk, or needed for exact exchange
     dfobj._df_build_mode = mode
     clear_df_jk_plan_cache(dfobj)
 
-    if mode == 'compact_gpu':
+    if mode == 'j_only':
+        if dfobj._j_only is None:
+            from pyscf import lib
+            omp = lib.num_threads()
+            lib.num_threads(_df_build_nthreads(build_threads))
+            try:
+                dfobj.build_j_only()
+            finally:
+                lib.num_threads(omp)
+        j3c = dfobj._j_only[0]
+        kind, detail, nbytes = 'incore', f'raw int3c2e{j3c.shape} {j3c.dtype}', int(j3c.nbytes)
+    elif mode == 'compact_gpu':
         if not (getattr(dfobj, 'backend', 1) & 2):
             raise ValueError(
                 "prepare_df_for_scf(build_mode='compact_gpu') needs "
@@ -504,6 +531,8 @@ def assert_df_incore(mf, where='assert_df_incore'):
         if plan is None or getattr(plan, 'bufCderi', None) is None:
             raise RuntimeError(f'{where}: compact_gpu mode but no device DF plan')
         return 'device', getattr(dfobj, '_cderi_compact_meta', {})
+    if mode == 'j_only' and dfobj._j_only is not None:
+        return 'incore', mf._df_cderi_detail
     kind, detail, _ = dfobj.describe_cderi()
     if kind != 'incore':
         raise RuntimeError(
@@ -551,6 +580,7 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
     ``xc_eval='cpu'`` overrides the profile: rho/vmat on GPU, functional by CPU
     libxc. Required for anything but PBE.
     '''
+    from pyscf.OpenCL.box_gemm import build_grids_gpu, can_build_grids_gpu
     prof = get_profile(name)
     mf.backend = prof['mf_backend']
     apply_scf_kw(mf, prof.get('scf_kw', {}))
@@ -565,8 +595,15 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
     if df_backend is not None and 'with_df' in mf.__dict__ and mf.with_df is not None:
         mf.with_df.backend = df_backend
     xc_path = prof.get('xc_path')
+    df_job = None
+    if setup and mode == 'j_only':  # CPU integrals (GIL released in libcint) overlap with GPU grid + XC setup below
+        pool = ThreadPoolExecutor(max_workers=1)
+        df_job = pool.submit(prepare_df_for_scf, mf, storage=df_storage, require_incore=require_df_incore, build_mode=mode)
+        pool.shutdown(wait=False)
     if setup and xc_path and (prof['mf_backend'] & 2):
         mol = mf.mol
+        if prof.get('gpu_grids') and mf.grids.coords is None and mf.small_rho_cutoff <= 1e-20 and can_build_grids_gpu(mf.grids):
+            build_grids_gpu(mf.grids)
         mf.initialize_grids(mol, dm)
         setup_kw = dict(prof.get('setup_kw', {}))
         if xc_eval is not None:
@@ -585,7 +622,9 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
             mf._gpu_xc_path = 'onthefly'
         else:
             raise ValueError(f'profile {name!r}: xc_path={xc_path!r}')
-    if setup:
+    if df_job is not None:
+        df_job.result()
+    elif setup:
         prepare_df_for_scf(mf, storage=df_storage, require_incore=require_df_incore,
                            build_mode=mode)
     mf._gpu_profile_name = name

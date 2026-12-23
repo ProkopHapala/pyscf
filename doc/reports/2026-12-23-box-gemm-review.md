@@ -61,7 +61,7 @@ Sections 1-3 describe the state *before* the changes below.
 | 6 | `mol_c2s()` returns the identity for `mol.cart`. |
 | 7 | `tests/test_box_gemm_parity.py` (29 tests, ~5 s), `expamples_prokop/bench_xc_ab.py`, `bench_md_scf_cycle.py --conv-tol`. |
 
-Known and not fixed: `expamples_prokop/test_opencl_xc_scf.py` crashes in the old `fused='gemm'` fallback (`INVALID_COMMAND_QUEUE`); it did so before these changes too.
+The older `fused='gemm'` crash is fixed in section 6.
 
 ## 5. Speedup experiments
 
@@ -81,3 +81,40 @@ Errors against CPU are unchanged. PTCDA SCF (step 1): 21 cycles, 1.63 s, |dE| = 
 4. **k-d tree grid order: rejected** (section 3).
 
 What remains is mostly GEMM, local/global memory traffic and barriers, so further AO-evaluation tricks will not help much. In the 2026-12-12 report `DF.build` is 58% of the PTCDA MD step; that is the larger target.
+
+## 6. Old precomputed paths: two crashes fixed
+
+- `fused='gemm'` and the blocked path: `setup_precomputed_gto` left `buf_vmat = None`, so the GPU wrote through a null pointer. The error surfaced later as `INVALID_COMMAND_QUEUE`. The buffer is now allocated; `test_opencl_xc_scf.py` runs to the end.
+- `fused='tiled'` with LDA: `INVALID_ARG_SIZE`, because the GGA argument positions were used for the shorter LDA kernel.
+
+`test_precomputed_paths` covers gemm / blocked / tiled for PBE and LDA.
+
+## 7. MD step: `DF.build` and setup
+
+`DF.build` on PTCDA 6-31g (nao 286, naux 2284, 8 threads): 1357 ms, of which int3c2e 434 ms and metric + Cholesky 66 ms. The rest is mostly the whitening TRSM and the transposes and copies around it. Only exchange needs the whitened tensor. For J alone, `J = I^T (V^-1 (I D))` with the raw integrals `I` gives the same matrix.
+
+Changes, default in the three `box_gemm*` profiles:
+
+1. `DF.build_j_only()` / `df_build_mode='j_only'`: keeps raw int3c2e and the Cholesky factor. J differs from the whitened one by 3.6e-13 (PTCDA). Cost per cycle is ~29 ms, hidden behind GPU XC. Hybrids, `storage='outcore'`, `_cderi_to_save` and an existing `_cderi` use `full`. If the tensor does not fit `max_memory` it raises instead of spilling to disk.
+2. `apply_gpu_profile` runs these CPU integrals in a thread while the GPU builds grids and the XC plan.
+3. `apply_gpu_profile` builds grids on the GPU if the caller has not built them and the grid scheme is supported.
+
+`bench_md_steps.py`, idle machine, median of 4 warm steps with projected MOs as the guess:
+
+| System | setup | SCF | whole step |
+|---|---:|---:|---:|
+| PTCDA 6-31g | 1894 -> 708 ms | 976 -> 1019 ms | 2882 -> 1738 ms (-40%) |
+| benzene cc-pVDZ | 99 -> 59 ms | 143 -> 149 ms | 242 -> 206 ms (-15%) |
+
+The "before" column already uses GPU grids. "Step" is setup + SCF, **without forces**. Timings are very sensitive to background load.
+
+Tried or measured, not adopted:
+
+- **Smaller auxiliary basis** (`def2-universal-jfit`, naux 1558 vs 2284): int3c2e only 479 -> 437 ms, and max|dJ| against exact J grows from 9e-6 to 1.4e-4.
+- **Schwarz-screened int3c2e**: 73-74% of pairs survive at 1e-11..1e-12. At 12 threads 387 -> ~320 ms, plus ~100 ms of Python pair tables, so no net gain yet. The C driver `GTOnr3c_compact_drv` is also missing from the installed `libcgto.so`, so `compact_gpu` cannot run on this install.
+- **Precomputed orthogonalisation for `eigh`**: not faster (6.1 vs 5.5 ms).
+- **CPU-GPU traffic**: all `enqueue_copy` calls together take 9 ms of a 1641 ms SCF. Not a bottleneck.
+
+Profiled PTCDA SCF (1641 ms, 27 XC calls): waiting for GPU kernels 1081 ms, `eigh` 324 ms, DIIS 103 ms, chkfile 37 ms. What is left is the number of cycles (11-14 warm), the XC kernels, `eigh` (12 ms per call here vs 6 ms in isolation, cause unknown) and int3c2e.
+
+Install problems, present before these changes: `libccsdt` is missing, so `mf.nuc_grad_method().kernel()` fails even on the CPU; `libcvhf.so` lacks `CVHFgrad_j_prescreen` / `CVHFgrad_k_prescreen` (LDA and range-separated DF gradient tests fail). Rebuilding `pyscf/lib` from this repo should fix both. With the `libccsdt` import stubbed, H2O PBE and PBE0 forces from these profiles match the CPU to 1e-4.

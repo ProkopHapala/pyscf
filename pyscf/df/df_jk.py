@@ -310,6 +310,8 @@ def get_jk(dfobj, dm, hermi=0, with_j=True, with_k=True, direct_scf_tol=1e-13):
 
 def _get_jk_cpu(dfobj, dm, hermi=0, with_j=True, with_k=True, direct_scf_tol=1e-13):
     assert (with_j or with_k)
+    if not with_k and getattr(dfobj, '_j_only', None) is not None:
+        return get_j_only(dfobj, dm), None
     if (not with_k and not dfobj.mol.incore_anyway and
         # 3-center integral tensor is not initialized
         dfobj._cderi is None):
@@ -442,6 +444,24 @@ def _get_jk_cpu(dfobj, dm, hermi=0, with_j=True, with_k=True, direct_scf_tol=1e-
     if with_k: vk = vk.reshape(dm_shape)
     logger.timer(dfobj, 'df vj and vk', *t0)
     return vj, vk
+
+def get_j_only(dfobj, dm):
+    '''J = I^T (V^-1 (I D)) from the raw tensor of ``DF.build_j_only()``.'''
+    j3c, metric, kind = dfobj._j_only
+    dms = numpy.asarray(dm)
+    if numpy.iscomplexobj(dms):
+        raise NotImplementedError('build_j_only: complex density matrices')
+    nao = dms.shape[-1]
+    dmtril = lib.pack_tril((dms + dms.swapaxes(-1, -2)).reshape(-1, nao, nao))
+    idx = numpy.arange(nao)
+    dmtril[:,idx*(idx+1)//2+idx] *= .5
+    d = dmtril.dot(j3c.T)
+    if kind == 'cd':
+        c = scipy.linalg.cho_solve(metric, d.T, check_finite=False).T
+    else:
+        c = d.dot(metric.T).dot(metric)
+    return lib.unpack_tril(c.dot(j3c), 1).reshape(dms.shape)
+
 
 def get_j(dfobj, dm, hermi=0, direct_scf_tol=1e-13):
     from pyscf.scf import _vhf

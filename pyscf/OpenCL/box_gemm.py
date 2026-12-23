@@ -313,6 +313,13 @@ def build_c2s_csr(c2s, tol=1e-12):
     return c2s_csr, c2s_t_csr
 
 
+def can_build_grids_gpu(grids):
+    '''True if build_grids_gpu reproduces grids.build() for this Grids setup.'''
+    from pyscf.dft import gen_grid, radi
+    return (type(grids) is gen_grid.Grids and grids.becke_scheme is gen_grid.original_becke and grids.mol.natm <= 240
+            and grids.radii_adjust in (None, radi.treutler_atomic_radii_adjust, radi.becke_atomic_radii_adjust))
+
+
 def build_grids_gpu(grids, mol=None, with_non0tab=False, sort_grids=True, ctx=None, queue=None, **kwargs):
     """Build a PySCF dft.Grids object using the OpenCL FP32 Becke partition kernel.
 

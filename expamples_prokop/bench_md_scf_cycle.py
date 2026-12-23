@@ -120,7 +120,7 @@ def project_dm0_from_mo(mo_coeff, mo_occ, s_new):
 def run_one_step(mol, profile, grid_level, df_threads, dm0=None, mo_prev=None, reset_cl=True,
                  e_ref=None, gpu_grids=False, scf_threads=1, conv_tol=None):
     from pyscf.OpenCL import init_device, reset_opencl
-    from pyscf.OpenCL.gpu_profiles import apply_gpu_profile, prepare_df_for_scf
+    from pyscf.OpenCL.gpu_profiles import apply_gpu_profile, get_profile, prepare_df_for_scf
     from pyscf.OpenCL.xc_grid import clear_xc_plan_cache
     from pyscf.OpenCL.box_gemm import build_grids_gpu
 
@@ -161,7 +161,8 @@ def run_one_step(mol, profile, grid_level, df_threads, dm0=None, mo_prev=None, r
 
     # Stage 3: DF cderi build (incore)
     t0 = time.perf_counter()
-    prepare_df_for_scf(mf, storage='incore', require_incore=True, build_threads=df_threads)
+    prepare_df_for_scf(mf, storage='incore', require_incore=True, build_threads=df_threads,
+                       build_mode=None if profile == 'cpu_reference' else get_profile(profile).get('df_build_mode'))
     t_df = (time.perf_counter() - t0) * 1e3
 
     # Stage 4: XC GPU setup (compile + tables + screen CSR + buffers)
@@ -199,7 +200,7 @@ def run_one_step(mol, profile, grid_level, df_threads, dm0=None, mo_prev=None, r
     conv_out = bool(mf.converged)
     cyc_out = int(mf.cycles)
     if hasattr(mf, 'with_df') and mf.with_df is not None:
-        mf.with_df._cderi = None
+        mf.with_df.reset()
     mf._xc_gpu_plan = None
     del mf, s1e, h1e
     gc.collect()

@@ -124,3 +124,66 @@ def test_scf_converges_with_profile_defaults():
         e.append(mf.kernel())
         assert mf.converged
     assert abs(e[0] - e[1]) < 1e-5
+
+
+@pytest.mark.parametrize('case', ('h2o_dz', 'h2o_dz_cart', 'benzene_dz'))
+def test_j_only_equals_whitened_df(case):
+    mol, _, dm, _ = system(case)
+    full = dft.RKS(mol, xc='PBE').density_fit().with_df.build()
+    raw = dft.RKS(mol, xc='PBE').density_fit().with_df.build_j_only()
+    dms = np.array([dm, dm + np.random.RandomState(1).rand(*dm.shape) * 1e-2])  # 2nd one is not symmetric
+    for d in (dm, dms):
+        assert abs(raw.get_jk(d, with_k=False)[0] - full.get_jk(d, with_k=False)[0]).max() < 1e-9
+    assert raw._cderi is None
+    assert abs(raw.get_jk(dm)[1] - full.get_jk(dm)[1]).max() < 1e-9  # K still works, builds _cderi on demand
+    assert raw.reset(mol)._j_only is None
+
+
+def test_j_only_linear_dependent_auxbasis(monkeypatch):
+    import scipy.linalg
+    mol, _, dm, _ = system('h2o_dz')
+    ref = dft.RKS(mol, xc='PBE').density_fit().with_df.build_j_only().get_jk(dm, with_k=False)[0]
+
+    def fail(*a, **k):
+        raise scipy.linalg.LinAlgError
+    monkeypatch.setattr(scipy.linalg, 'cho_factor', fail)
+    raw = dft.RKS(mol, xc='PBE').density_fit().with_df.build_j_only()
+    assert raw._j_only[2] == 'eig'
+    assert abs(raw.get_jk(dm, with_k=False)[0] - ref).max() < 1e-8
+
+
+def test_profile_uses_j_only_except_for_hybrids(monkeypatch):
+    # mf.__getattr__ imports all of pyscf for any missing attribute (gradients probe `with_x2c`), incl. cc, whose
+    # libccsdt is absent from some binary installs.  Not needed here, so stub it.
+    import sys, types
+    monkeypatch.setitem(sys.modules, 'pyscf.__all__', types.ModuleType('pyscf.__all__'))
+    mol = system('h2o_dz')[0]
+    for xc, kw, raw in (('PBE', {}, True), ('PBE0', {'xc_eval': 'cpu'}, False)):
+        mf = dft.RKS(mol, xc=xc).density_fit()
+        mf.grids.level = 1
+        apply_gpu_profile(mf, 'production_box_gemm_gto', **kw)
+        assert (mf.with_df._j_only is not None) == raw
+        assert (mf.with_df._cderi is None) == raw
+        ref = dft.RKS(mol, xc=xc).density_fit()
+        ref.grids.level = 1
+        assert mf.kernel() == pytest.approx(ref.kernel(), abs=1e-5)
+        assert abs(mf.nuc_grad_method().kernel() - ref.nuc_grad_method().kernel()).max() < 1e-4
+
+
+@pytest.mark.parametrize('xc', ('PBE', 'LDA,VWN'))
+@pytest.mark.parametrize('fused', ('gemm', False, 'tiled'))
+def test_precomputed_paths(fused, xc):
+    mol, grids, dm, ref = system('h2o_dz', xc)
+    xc_grid.clear_xc_plan_cache()
+    plan = xc_grid.get_xc_grid_plan(mol, grids, xc)
+    plan.setup_precomputed_gto(fused=fused, xc_eval='gpu' if xc == 'PBE' else 'cpu')
+    n, e, v = plan.nr_rks_precomputed_gto(dm)
+    assert abs(e - ref[1]) < 3e-5
+    assert abs(v - ref[2]).max() < 3e-5
+
+
+def test_j_only_respects_outcore_request():
+    from pyscf.OpenCL.gpu_profiles import prepare_df_for_scf
+    mf = dft.RKS(system('h2o_dz')[0], xc='PBE').density_fit()
+    prepare_df_for_scf(mf, storage='outcore', build_mode='j_only')
+    assert mf.with_df._j_only is None and mf.with_df.describe_cderi()[0] == 'outcore'

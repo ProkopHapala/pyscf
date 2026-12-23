@@ -23,6 +23,7 @@ J-metric density fitting
 
 import contextlib
 import numpy
+import scipy.linalg
 import h5py
 from pyscf import lib
 from pyscf import ao2mo
@@ -135,11 +136,12 @@ class DF(lib.StreamObject):
 # If _cderi is specified, the 3C-integral tensor will be read from this file
         self._cderi = None
         self._vjopt = None
+        self._j_only = None  # (raw int3c2e, metric factor, kind) from build_j_only()
         self._rsh_df = {}  # Range separated Coulomb DF objects
         self.backend = 1  # 1=CPU, 2=GPU(OpenCL), 3=both(compare)
 
     __getstate__, __setstate__ = lib.generate_pickle_methods(
-            excludes=('_cderi_to_save', '_cderi', '_vjopt', '_rsh_df'),
+            excludes=('_cderi_to_save', '_cderi', '_vjopt', '_j_only', '_rsh_df'),
             reset_state=True)
 
     @property
@@ -282,7 +284,31 @@ class DF(lib.StreamObject):
             self.auxmol = None
         self._cderi = None
         self._vjopt = None
+        self._j_only = None
         self._rsh_df = {}
+        return self
+
+    def build_j_only(self):
+        '''Coulomb-only setup: raw int3c2e (naux, nao_pair) + factorized metric, no whitening.
+
+        J = I^T (V^-1 (I D)) equals the J from ``_cderi`` to FP64 rounding but skips the O(naux^2 nao_pair) TRSM,
+        ~2/3 of ``build()``.  ``get_jk(with_k=False)`` then uses it; K still builds ``_cderi`` on demand.
+        '''
+        mol = self.mol
+        auxmol = self.auxmol = addons.make_auxmol(mol, self.auxbasis)
+        if mol.cart != auxmol.cart:
+            raise NotImplementedError('build_j_only: mol and auxmol must both be spherical or both Cartesian')
+        need_mb = self.cderi_nbytes_estimate() / 1e6
+        avail_mb = self.max_memory - lib.current_memory()[0]
+        if need_mb >= .9 * avail_mb:
+            raise MemoryError(f'build_j_only needs {need_mb:.0f} MB in RAM, {avail_mb:.0f} MB left under max_memory={self.max_memory}. '
+                              f"Raise max_memory or use df_build_mode='full' (can spill to disk).")
+        j2c = auxmol.intor('int2c2e', hermi=1)
+        try:
+            metric = scipy.linalg.cho_factor(j2c, lower=True), 'cd'
+        except scipy.linalg.LinAlgError:
+            metric = incore._eig_decompose(mol, j2c), 'eig'  # same linear-dependency treatment as cholesky_eri
+        self._j_only = (incore.aux_e2(mol, auxmol, intor='int3c2e', aosym='s2ij').T,) + metric
         return self
 
     def loop(self, blksize=None):

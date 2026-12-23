@@ -35,6 +35,7 @@ from dataclasses import replace
 
 # |g| is what limits forces (max|dF| ~ 1e-5 at 5e-5); E has ~2e-6 Ha FP32 noise, so a tighter conv_tol only adds cycles.
 # conv_check is an extra undamped diagonalization: costs a cycle and makes the forces of small-gap molecules worse.
+J_MODES = ('j_only', 'j_direct', 'j_auto')  # DF build modes without a whitened `_cderi`
 BOX_SCF_KW = {'conv_tol': 1e-5, 'conv_tol_grad': 5e-5, 'conv_check': False, 'dm_extrapolation': 6, 'overlap_j_xc': True}
 
 GPU_PROFILES = {
@@ -169,7 +170,7 @@ GPU_PROFILES = {
         'description': 'Spatial-box compact-AO 64x64x16 GEMM + species-deduplicated L1 Hermite OTF + per-shell screening + micro-tile skip + sparse c2s; GPU PBE; CPU DF J.',
         'mf_backend': 2,
         'df_backend': 1,
-        'df_build_mode': 'j_only',
+        'df_build_mode': 'j_auto',
         'gpu_grids': True,
         'xc_path': 'onthefly',
         'setup_kw': {'xc_eval': 'gpu', 'gpu_xc': 'auto', 'rho_mode': 'box_gemm', 'vmat_mode': 'box_gemm', 'vmat_grid_splits': 256},
@@ -185,7 +186,7 @@ GPU_PROFILES = {
         'description': 'Spatial-box compact-AO 64x64x16 GEMM + direct contracted GTO (native_exp2, zero Hermite tables, zero sqrt/log1p/1/r) + micro-tile skip + sparse c2s.',
         'mf_backend': 2,
         'df_backend': 1,
-        'df_build_mode': 'j_only',
+        'df_build_mode': 'j_auto',
         'gpu_grids': True,
         'xc_path': 'onthefly',
         'setup_kw': {'xc_eval': 'gpu', 'gpu_xc': 'auto', 'rho_mode': 'box_gemm_gto', 'vmat_mode': 'box_gemm_gto', 'vmat_grid_splits': 256},
@@ -201,7 +202,7 @@ GPU_PROFILES = {
         'description': 'Same as production_box_gemm_gto but with IEEE exp2() instead of native_exp2() for accuracy A/B.',
         'mf_backend': 2,
         'df_backend': 1,
-        'df_build_mode': 'j_only',
+        'df_build_mode': 'j_auto',
         'gpu_grids': True,
         'xc_path': 'onthefly',
         'setup_kw': {'xc_eval': 'gpu', 'gpu_xc': 'auto', 'rho_mode': 'box_gemm_gto_exact', 'vmat_mode': 'box_gemm_gto_exact', 'vmat_grid_splits': 256},
@@ -427,6 +428,8 @@ def prepare_df_for_scf(mf, storage=None, require_incore=False, build_threads=Non
     - ``build_mode='j_only'``: raw int3c2e + metric factor, no TRSM (``DF.build_j_only``);
       same J as ``full`` to FP64 rounding, CPU DF-J only. Uses ``full`` instead for hybrids (K needs `_cderi`),
       ``storage='outcore'``, ``_cderi_to_save`` or an existing `_cderi`.
+    - ``build_mode='j_direct'``: J on the GPU without storing int3c2e (``DF.build_j_direct``), same exceptions as ``j_only``;
+      ``'j_auto'``: ``j_direct`` for large, ``j_only`` for small molecules.
     - ``build_mode='compact_gpu'``: screened compact FP64 int3c + GPU FP32
       whitening; no host `_cderi`; requires GPU DF-J. J-only.
 
@@ -460,16 +463,24 @@ def prepare_df_for_scf(mf, storage=None, require_incore=False, build_threads=Non
     if dfobj is None:
         return mf
     mode = resolve_df_build_mode(build_mode)
-    if mode == 'j_only':
+    if mode in J_MODES:
         if getattr(dfobj, 'backend', 1) & 2:
-            raise ValueError("build_mode='j_only' is CPU DF-J; set with_df.backend=1")
+            raise ValueError(f'build_mode={mode!r} needs with_df.backend=1 (backend 2 is the stored-tensor GPU DF-J)')
         want_file = dfobj._cderi_to_save is not None or 'outcore' in (storage, getattr(dfobj, 'storage', 'auto'))
         if dfobj._cderi is not None or want_file or mf._numint.libxc.is_hybrid_xc(mf.xc):
             mode = 'full'  # whitened tensor already there, requested on disk, or needed for exact exchange
+    if mode == 'j_auto':
+        from pyscf.OpenCL.j_engine import use_direct_j
+        from pyscf.df.addons import make_auxmol
+        mode = 'j_direct' if use_direct_j(mf.mol, make_auxmol(mf.mol, dfobj.auxbasis)) else 'j_only'
     dfobj._df_build_mode = mode
     clear_df_jk_plan_cache(dfobj)
 
-    if mode == 'j_only':
+    if mode == 'j_direct':
+        if dfobj._j_direct is None:
+            dfobj.build_j_direct()
+        kind, detail, nbytes = 'direct', 'three-center integrals not stored', 0
+    elif mode == 'j_only':
         if dfobj._j_only is None:
             from pyscf import lib
             omp = lib.num_threads()
@@ -535,6 +546,8 @@ def assert_df_incore(mf, where='assert_df_incore'):
         if plan is None or getattr(plan, 'bufCderi', None) is None:
             raise RuntimeError(f'{where}: compact_gpu mode but no device DF plan')
         return 'device', getattr(dfobj, '_cderi_compact_meta', {})
+    if mode == 'j_direct' and dfobj._j_direct is not None:
+        return 'direct', mf._df_cderi_detail
     if mode == 'j_only' and dfobj._j_only is not None:
         return 'incore', mf._df_cderi_detail
     kind, detail, _ = dfobj.describe_cderi()
@@ -602,7 +615,7 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
         mf.with_df.backend = df_backend
     xc_path = prof.get('xc_path')
     df_job = None
-    if setup and mode == 'j_only':  # CPU integrals (GIL released in libcint) overlap with GPU grid + XC setup below
+    if setup and mode in J_MODES:  # CPU integrals (GIL released in libcint) overlap with GPU grid + XC setup below
         pool = ThreadPoolExecutor(max_workers=1)
         df_job = pool.submit(prepare_df_for_scf, mf, storage=df_storage, require_incore=require_df_incore, build_mode=mode)
         pool.shutdown(wait=False)

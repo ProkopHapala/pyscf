@@ -137,11 +137,12 @@ class DF(lib.StreamObject):
         self._cderi = None
         self._vjopt = None
         self._j_only = None  # (raw int3c2e, metric factor, kind) from build_j_only()
+        self._j_direct = None  # from build_j_direct()
         self._rsh_df = {}  # Range separated Coulomb DF objects
         self.backend = 1  # 1=CPU, 2=GPU(OpenCL), 3=both(compare)
 
     __getstate__, __setstate__ = lib.generate_pickle_methods(
-            excludes=('_cderi_to_save', '_cderi', '_vjopt', '_j_only', '_rsh_df'),
+            excludes=('_cderi_to_save', '_cderi', '_vjopt', '_j_only', '_j_direct', '_rsh_df'),
             reset_state=True)
 
     @property
@@ -284,8 +285,22 @@ class DF(lib.StreamObject):
             self.auxmol = None
         self._cderi = None
         self._vjopt = None
-        self._j_only = None
+        self._j_only = self._j_direct = None
         self._rsh_df = {}
+        return self
+
+    def _factor_metric(self):
+        j2c = self.auxmol.intor('int2c2e', hermi=1)
+        try:
+            return scipy.linalg.cho_factor(j2c, lower=True), 'cd'
+        except scipy.linalg.LinAlgError:
+            return incore._eig_decompose(self.mol, j2c), 'eig'  # same linear-dependency treatment as cholesky_eri
+
+    def build_j_direct(self):
+        '''Coulomb-only setup on the GPU without storing int3c2e, see ``OpenCL/j_engine.py:DirectJ``.'''
+        from pyscf.OpenCL.j_engine import DirectJ
+        self.auxmol = addons.make_auxmol(self.mol, self.auxbasis)
+        self._j_direct = DirectJ(self.mol, self.auxmol, *self._factor_metric())
         return self
 
     def build_j_only(self):
@@ -303,11 +318,7 @@ class DF(lib.StreamObject):
         if need_mb >= .9 * avail_mb:
             raise MemoryError(f'build_j_only needs {need_mb:.0f} MB in RAM, {avail_mb:.0f} MB left under max_memory={self.max_memory}. '
                               f"Raise max_memory or use df_build_mode='full' (can spill to disk).")
-        j2c = auxmol.intor('int2c2e', hermi=1)
-        try:
-            metric = scipy.linalg.cho_factor(j2c, lower=True), 'cd'
-        except scipy.linalg.LinAlgError:
-            metric = incore._eig_decompose(mol, j2c), 'eig'  # same linear-dependency treatment as cholesky_eri
+        metric = self._factor_metric()
         self._j_only = (incore.aux_e2(mol, auxmol, intor='int3c2e', aosym='s2ij').T,) + metric
         return self
 

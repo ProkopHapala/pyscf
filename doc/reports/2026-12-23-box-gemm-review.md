@@ -223,3 +223,32 @@ Total PTCDA force vs CPU code at the same density: 1.2e-6 Ha/bohr.
 **Upstream quirk.** `md.set_seed()` does not affect `MaxwellBoltzmannVelocity` (its default `rng` is bound at import); pass `rng=` for reproducible velocities.
 
 Remaining PTCDA step: CPU int3c2e in the setup ~460 ms, SCF ~400 ms, forces ~500 ms.
+
+## 12. Coulomb matrix on the GPU without stored three-center integrals
+
+Density fitting needs (ij|P) for J = (ij|P) (P|Q)^-1 (Q|kl) D_kl. Until now they were computed on the CPU at every geometry and kept in RAM (`j_only`). `DirectJ` (`pyscf/OpenCL/j_engine.py`, `DF.build_j_direct`) never forms them: rho_P is the potential of the AO pair density at the auxiliary functions, J_ij the potential of the fitted density at the AO pairs, both from the kernels of section 10.
+
+- Density matrix -> Hermite coefficients and back are sparse matrices, built once per geometry (~1e5 nonzeros for PTCDA).
+- J is linear in D: each SCF cycle computes only the change since the last one (restart after 20 increments).
+- Forces reuse the fitting coefficients of the SCF.
+- The metric (P|Q) and its factor stay on the CPU in FP64, with the same treatment of linear dependencies as `j_only`.
+
+`df_build_mode`: `j_direct`, `j_only`, or `j_auto` (default of the box profiles): direct if `nao^2 naux > 5e7` and the Hermite order is <= 14. Hybrids still need `_cderi` and use `full`.
+
+`bench_md_stages.py`, whole step with forces, 4 threads, both modes interleaved in one process, two repeats each:
+
+| System | nao^2 naux | (ij\|P) in RAM | `j_only` | `j_direct` |
+|---|---:|---:|---:|---:|
+| guanine cc-pVDZ | 2.8e7 | 114 MB | **535 ms** | 650-711 ms |
+| C-G pair 6-31g | 5.7e7 | 229 MB | 785-794 ms | **686-705 ms** |
+| C-G pair cc-pVDZ | 1.6e8 | 625 MB | 1119-1462 ms | **994-1053 ms** |
+| PTCDA 6-31g | 1.9e8 | 750 MB | 1562-1588 ms | **1241-1264 ms** |
+| PTCDA cc-pVDZ | 4.8e8 | 1937 MB | 2894-2897 ms | **2172-2216 ms** |
+
+`bench_md_nve.py`, PTCDA 6-31g: 1788-1801 -> 1350-1425 ms, same cycles and energy drift. **With the CPU busy (two rustc processes) the gain disappeared** (2117 vs 2156, 1725 vs 1773 ms).
+
+PTCDA 6-31g setup 680 -> 230 ms; J per cycle ~85 ms beside XC (45 ms), ~50 ms alone.
+
+Accuracy: J vs stored integrals <= 1.7e-9 in FP64 (PTCDA), 3.8e-9 mixed (up to 7.5e-8 for H2S cc-pVTZ cart); E and forces vs a converged FP64 CPU run, PTCDA: 6.6e-6 Ha, 1.4e-5 Ha/bohr (`j_only`: 8.6e-6, 1.4e-5).
+
+Tried, no gain: a separate OpenCL queue for J.

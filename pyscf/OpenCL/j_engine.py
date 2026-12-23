@@ -7,19 +7,24 @@ so no integrals are stored and the cost depends on total L only.  E = c.rho - c.
     dE/dA from V of the auxiliary density at the AO pairs, dE/dC from V of (AO pairs - auxiliary) at the auxiliary centers.
 Precision: contributions with Schwarz bound > FP64_CUT are done in FP64, the rest in FP32; sums are always FP64.
 """
+import threading
 from functools import lru_cache
 from math import pi
 
 import numpy as np
+from scipy.sparse import csr_matrix
 
+from pyscf.df.df_jk import solve_metric
 from .box_gemm import SP_CART_FACTOR, split_coords4
 
 CUTOFF = 1e-10     # skip target/source primitives if sqrt((t|t)) sqrt((s|s)) is below
 FP64_CUT = 1e-4    # and use FP64 above this
+DIRECT_J_MIN = 5e7  # nao^2 naux from which use_direct_j() says yes
 MAX_L = 14         # Lt + Ls; the generated code grows as ~L^4
 T_MAX, T_STEP = 46.0, 1.0 / 16
 _prg_cache = {}
 _boys_cache = {}
+_kernel_cache = {}
 
 
 @lru_cache(None)
@@ -119,6 +124,15 @@ class _Dist:
     def __init__(self, L, P, p, h, qt, **extra):
         self.L, self.P, self.p, self.h, self.extra = L, P, p, h, extra
         self.qs, self.qt = schwarz(L, p, h), qt
+        self.pos = None  # split coordinates, made on first use
+
+    def with_h(self, h):
+        '''Source at the same centers with other coefficients.'''
+        if self.pos is None:
+            self.pos = np.stack(split_coords4(self.P), axis=1)
+        x = _Dist(self.L, self.P, self.p, h, None)
+        x.pos = self.pos
+        return x
 
 
 @lru_cache(None)
@@ -135,10 +149,12 @@ def _schwarz_matrix(L):
     return m
 
 
-def schwarz(L, p, h):
-    '''sqrt((rho|rho)) of rho = sum h_tuv Lambda_tuv(p).'''
+def schwarz(L, p, h, upper=False):
+    '''sqrt((rho|rho)) of rho = sum h_tuv Lambda_tuv(p); upper: bound for any signs of h.'''
     idx, _ = hermite_index(L)
     m = _schwarz_matrix(L)
+    if upper:
+        m, h = abs(m), abs(h)
     hp = h * p[:, None] ** (0.5 * np.array([sum(a) for a in idx]))
     q2 = 2 * pi ** 2.5 / (p * p * np.sqrt(2 * p)) * np.einsum('ni,ni->n', hp.dot(m), hp)
     return np.sqrt(np.maximum(q2, 0.0))
@@ -292,16 +308,18 @@ def nuc_dist(mol, q=1e13, q_eff=1e2):
 def _buffers(ctx, x, role, real):
     '''Device copies sorted by bound. role 's': source of order L; 't': target.'''
     import pyopencl as cl
-    key = ('buf', role, real)
-    if key not in x.extra:
+    mk = lambda y: cl.Buffer(ctx, cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(y))
+    if role not in x.extra:
         q = x.qs if role == 's' else x.qt
         o = np.argsort(-q, kind='stable')
-        mk = lambda y: cl.Buffer(ctx, cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(y))
-        bufs = [mk(np.stack(split_coords4(x.P[o]), axis=1)), mk(x.p[o].astype(real)), mk(q[o].astype(np.float32))]
-        if role == 's':
-            bufs.append(mk(x.h[o].astype(real)))
-        x.extra[key] = bufs, o
-    return x.extra[key]
+        if x.pos is None:
+            x.pos = np.stack(split_coords4(x.P), axis=1)
+        x.extra[role] = o, mk(x.pos[o]), mk(q[o].astype(np.float32))
+    o, pos, q = x.extra[role]
+    key = role, real
+    if key not in x.extra:
+        x.extra[key] = [pos, mk(x.p[o].astype(real)), q] + ([mk(x.h[o].astype(real))] if role == 's' else [])
+    return x.extra[key], o
 
 
 def _program(ctx, Lt, Ls, real):
@@ -312,15 +330,18 @@ def _program(ctx, Lt, Ls, real):
     kb = (id(ctx), Lt + Ls, real)
     if kb not in _boys_cache:
         _boys_cache[kb] = cl.Buffer(ctx, cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(boys_table(Lt + Ls + 5), dtype=real))
-    return _prg_cache[key], _boys_cache[kb]
+    kk = key + (threading.get_ident(),)  # kernel objects hold their arguments: one per thread (SCF runs J beside XC)
+    if kk not in _kernel_cache:
+        _kernel_cache[kk] = cl.Kernel(_prg_cache[key], 'jpot')
+    return _kernel_cache[kk], _boys_cache[kb]
 
 
-def potential(target, sources, cutoff=CUTOFF, fp64_cut=FP64_CUT, min_items=16384):
-    '''V (n, nherm(target.L+1)) of the listed (sign, _Dist) sources at the target centers.'''
+def potential(target, sources, cutoff=CUTOFF, fp64_cut=FP64_CUT, min_items=16384, deriv=1):
+    '''V (n, nherm(target.L+deriv)) of the listed (sign, _Dist) sources at the target centers.'''
     import pyopencl as cl
     from . import init_device
     ctx, queue = init_device(quiet=True)
-    n, Lt = target.p.size, target.L + 1
+    n, Lt = target.p.size, target.L + deriv
     nchunk = max(1, min(64, min_items // n))  # few targets: split the source loop to fill the GPU
     V = np.zeros((n, nherm(Lt)))
     jobs = []
@@ -330,10 +351,10 @@ def potential(target, sources, cutoff=CUTOFF, fp64_cut=FP64_CUT, min_items=16384
         for real, hi, lo in ((np.float64, np.inf, fp64_cut), (np.float32, fp64_cut, cutoff)):
             if target.qt.max() * src.qs.max() <= lo:
                 continue
-            prg, boys = _program(ctx, Lt, src.L, real)
+            knl, boys = _program(ctx, Lt, src.L, real)
             (tb, order), (sb, _) = _buffers(ctx, target, 't', real), _buffers(ctx, src, 's', real)
             out = cl.Buffer(ctx, cl.mem_flags.WRITE_ONLY, nchunk * V.nbytes)
-            cl.Kernel(prg, 'jpot')(queue, (-(-n // 64) * 64, nchunk), (64, 1), *tb, np.int32(n), *sb, np.int32(src.p.size), boys, np.float32(hi), np.float32(lo), out)
+            knl(queue, (-(-n // 64) * 64, nchunk), (64, 1), *tb, np.int32(n), *sb, np.int32(src.p.size), boys, np.float32(hi), np.float32(lo), out)
             queue.flush()
             jobs.append((sign, out))
     host = np.empty((nchunk,) + V.shape)
@@ -352,6 +373,11 @@ def max_order(mol, auxmol):
 def use_gpu(mol, auxmol):
     '''Is the GPU faster than the screened CPU code, and the angular momentum supported?'''
     return mol.nao**2 * auxmol.nao > 2e6 and max_order(mol, auxmol) <= MAX_L
+
+
+def use_direct_j(mol, auxmol):
+    '''Is DirectJ faster than stored int3c2e (DF.build_j_only) for a whole SCF? See doc/reports/2026-12-23-box-gemm-review.md, section 12.'''
+    return mol.nao**2 * auxmol.nao > DIRECT_J_MIN and max_order(mol, auxmol) <= MAX_L
 
 
 def df_j_force(mol, auxmol, dm, coef, aux_response=True, cutoff=CUTOFF, fp64_cut=FP64_CUT, nuc=False):
@@ -376,3 +402,133 @@ def df_j_force(mol, auxmol, dm, coef, aux_response=True, cutoff=CUTOFF, fp64_cut
         V = potential(t, [(-1, s) for s in pairs], cutoff, fp64_cut)
         add(t.extra['ia'], np.einsum('xni,ni->xn', t.extra['gp'], V))
     return de
+
+
+def _sparse(rows, cols, vals, shape):
+    return csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=shape)
+
+
+class DirectJ:
+    '''Density-fitted Coulomb matrix without stored three-center integrals, one object per geometry.
+
+    X: AO = X^T primitive Cartesians. Per Hermite order, a sparse S maps primitive density elements to Hermite coefficients:
+        h = S vec(X D X^T),   rho_P = (P|h),   c = (P|Q)^-1 rho,   J = X^T unvec(S^T V[c]) X (symmetrized)
+    J is linear in D, so only the change of D since the last call is computed; it is small and mostly FP32.
+    '''
+    CUTOFF, FP64_CUT = 1e-10, 1e-4  # bounds include max|D| resp. max|c|, see potential()
+    MAX_INCREMENTS = 20
+
+    def __init__(self, mol, auxmol, metric, kind):
+        self.mol, self.auxmol = mol, auxmol
+        self.pairs, self.X = self._pair_maps()  # X sparse
+        self.aux, self.Xaux = self._aux_maps()
+        self.metric, self.kind = metric, kind  # DF._factor_metric()
+        self.dm = None
+
+    def _pair_maps(self, cutoff=1e-13):
+        mol = self.mol
+        atom, ls, exps, loc, X = prim_shells(mol)
+        R, N = mol.atom_coords(), X.shape[0]
+        w = np.maximum.reduceat(abs(X).max(1), loc[:-1])
+        i, j = np.tril_indices(ls.size)
+        swap = ls[i] < ls[j]
+        i, j = np.where(swap, j, i), np.where(swap, i, j)
+        mu = exps[i] * exps[j] / (exps[i] + exps[j])
+        keep = w[i] * w[j] * np.exp(-mu * ((R[atom[i]] - R[atom[j]]) ** 2).sum(1)) > cutoff
+        i, j = i[keep], j[keep]
+        order = np.argsort(ls[i] + ls[j], kind='stable')
+        i, j = i[order], j[order]
+        out = []
+        for L in np.unique(ls[i] + ls[j]):
+            mL = ls[i] + ls[j] == L
+            iL, jL = i[mL], j[mL]
+            nh, rows, cols, vals = nherm(L), [], [], []
+            _, inv = hermite_index(L)
+            for la in range((L + 1) // 2, min(L, ls.max()) + 1):
+                lb, k = L - la, np.flatnonzero(ls[iL] == la)
+                if not k.size:
+                    continue
+                ii, jj = iL[k], jL[k]
+                A, B = R[atom[ii]], R[atom[jj]]
+                E = [hermite_E(la, lb, exps[ii], exps[jj], A[:, x] - B[:, x]) for x in range(3)]
+                fac = np.where(ii == jj, 1.0, 2.0)
+                for ka, ca in enumerate(cart_list(la)):
+                    for kb, cb in enumerate(cart_list(lb)):
+                        col = (loc[ii] + ka) * N + loc[jj] + kb
+                        for t, ex in enumerate(E[0][ca[0], cb[0]]):
+                            for u, ey in enumerate(E[1][ca[1], cb[1]]):
+                                for v, ez in enumerate(E[2][ca[2], cb[2]]):
+                                    rows.append(k * nh + inv[t, u, v]); cols.append(col); vals.append(fac * ex * ey * ez)
+            S = _sparse(rows, cols, vals, (iL.size * nh, N * N))
+            a, b = exps[iL], exps[jL]
+            P = (a[:, None] * R[atom[iL]] + b[:, None] * R[atom[jL]]) / (a + b)[:, None]
+            ww = np.repeat(w, np.diff(loc))
+            bound = schwarz(L, a + b, (abs(S) @ np.outer(ww, ww).ravel()).reshape(-1, nh), upper=True)
+            out.append((_Dist(L, P, a + b, np.zeros((iL.size, nh)), bound), S))
+        return out, csr_matrix(X)
+
+    def _aux_maps(self):
+        atom, ls, exps, loc, X = prim_shells(self.auxmol)
+        R, out = self.auxmol.atom_coords(), []
+        ax = abs(X).max(1)
+        for l in np.unique(ls):
+            s = np.flatnonzero(ls == l)
+            p, nh, k = exps[s], nherm(l), np.arange(s.size)
+            E = hermite_E(l, 0, p, np.zeros_like(p), np.zeros_like(p))
+            _, inv = hermite_index(l)
+            rows, cols, vals = [], [], []
+            for m, c in enumerate(cart_list(l)):
+                for t, ex in enumerate(E[c[0], 0]):
+                    for u, ey in enumerate(E[c[1], 0]):
+                        for v, ez in enumerate(E[c[2], 0]):
+                            rows.append(k * nh + inv[t, u, v]); cols.append(loc[s] + m); vals.append(ex * ey * ez)
+            S = _sparse(rows, cols, vals, (s.size * nh, X.shape[0]))
+            out.append((_Dist(l, R[atom[s]], p, np.zeros((s.size, nh)), schwarz(l, p, (abs(S) @ ax).reshape(-1, nh), upper=True)), S))
+        return out, csr_matrix(X)
+
+    def _apply(self, targets, sources, x):
+        '''sum over orders of S_target^T V[S_source x].'''
+        src = []
+        for d, S in sources:
+            h = (S @ x).reshape(-1, nherm(d.L))
+            if h.any():
+                src.append((1, d.with_h(h)))
+        return sum(S.T @ potential(d, src, self.CUTOFF, self.FP64_CUT, deriv=0).ravel() for d, S in targets) if src else 0.
+
+    def _fit(self, dm):
+        rho = self.Xaux.T @ (self._apply(self.aux, self.pairs, (self.X @ (self.X @ dm).T).ravel()) + np.zeros(self.Xaux.shape[0]))
+        return solve_metric(self.metric, self.kind, rho)
+
+    def _j(self, c):
+        N = self.X.shape[0]
+        M = (self._apply(self.pairs, self.aux, self.Xaux @ c) + np.zeros(N * N)).reshape(N, N)
+        J = self.X.T @ (self.X.T @ M).T
+        return (J + J.T) * .5
+
+    def _update(self, dm):
+        dm = (dm + dm.T) * .5
+        if self.dm is None or self.n >= self.MAX_INCREMENTS:
+            self.dm, self.c, self.J, self.n = np.zeros_like(dm), 0., 0., 0
+            self._jc = 0.
+        if np.array_equal(dm, self.dm):
+            return
+        self.c = self.c + self._fit(dm - self.dm)
+        self.dm = dm
+        self.n += 1
+
+    def fit(self, dm):
+        '''Fitting coefficients (P|Q)^-1 (Q|ij) D_ij.'''
+        self._update(np.asarray(dm))
+        return self.c
+
+    def get_j(self, dm):
+        dm = np.asarray(dm)
+        if np.iscomplexobj(dm):
+            raise NotImplementedError('DirectJ: complex density matrices')
+        if dm.ndim == 3:
+            return np.array([self.get_j(d) for d in dm])
+        self._update(dm)
+        dc = self.c - self._jc
+        if np.any(dc):
+            self.J, self._jc = self.J + self._j(dc), self.c
+        return self.J.copy()

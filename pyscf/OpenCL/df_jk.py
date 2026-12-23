@@ -18,7 +18,7 @@ DF_GEMM_TM = 64
 DF_GEMM_TN = 64
 DF_GEMM_WGX = 32
 DF_GEMM_WGY = 8
-DF_BUILD_MODES = ('full', 'compact_gpu', 'j_only')
+DF_BUILD_MODES = ('full', 'compact_gpu', 'j_only', 'j_direct', 'j_auto')
 _DEFAULT_COMPACT_CUTOFF = 1e-14
 _DEFAULT_PANEL_PAIRS = 4096
 

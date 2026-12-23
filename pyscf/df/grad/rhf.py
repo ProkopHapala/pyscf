@@ -351,20 +351,24 @@ def get_j_force(mf_grad, mol=None, dm=None, cutoff=1e-12, engine='cpu', nuc=Fals
     idx = numpy.arange(nao)
     dm_tril[idx*(idx+1)//2+idx] *= .5
 
+    if engine == 'auto':
+        from pyscf.OpenCL.j_engine import use_gpu
+        engine = 'gpu' if use_gpu(mol, auxmol) else 'cpu'
     # c = (P|Q)^-1 (Q|ij) D_ij
-    j2c = auxmol.intor('int2c2e', hermi=1)
-    if getattr(with_df, '_j_only', None) is not None:
+    direct = getattr(with_df, '_j_direct', None)
+    if direct is None or engine == 'cpu':
+        j2c = auxmol.intor('int2c2e', hermi=1)
+    if direct is not None:
+        pass  # coefficients kept from the SCF
+    elif getattr(with_df, '_j_only', None) is not None:
         rho = with_df._j_only[0].dot(dm_tril)  # integrals kept from the SCF
     else:
         aux_loc = auxmol.ao_loc
         get_int3c = _int3c_wrapper(mol, auxmol, 'int3c2e', 's2ij')
         rho = numpy.hstack([dm_tril.dot(get_int3c((0, mol.nbas, 0, mol.nbas, b0, b1)))
                             for b0, b1, n in balance_partition(aux_loc, 240)])
-    coef = scipy.linalg.solve(j2c, rho, assume_a='pos')
+    coef = scipy.linalg.solve(j2c, rho, assume_a='pos') if direct is None else direct.fit(dm)
 
-    if engine == 'auto':
-        from pyscf.OpenCL.j_engine import use_gpu
-        engine = 'gpu' if use_gpu(mol, auxmol) else 'cpu'
     logger.debug(mf_grad, 'df J force on %s', engine)
     if engine == 'gpu':
         from pyscf.OpenCL.j_engine import df_j_force

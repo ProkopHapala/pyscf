@@ -13,12 +13,12 @@ from pyscf.OpenCL.gpu_profiles import apply_gpu_profile
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--mol', default='PTCDA'); ap.add_argument('--basis', default='6-31g'); ap.add_argument('--steps', type=int, default=15); ap.add_argument('--dt-fs', type=float, default=1.)
-ap.add_argument('--T', type=float, default=300.); ap.add_argument('--old', action='store_true'); ap.add_argument('--tolg', type=float); ap.add_argument('--save', help='npy file for E_tot per step'); ap.add_argument('--profile', default='production_box_gemm_gto')
+ap.add_argument('--T', type=float, default=300.); ap.add_argument('--df', help='df_build_mode, e.g. j_only or j_direct'); ap.add_argument('--old', action='store_true'); ap.add_argument('--tolg', type=float); ap.add_argument('--save', help='npy file for E_tot per step'); ap.add_argument('--profile', default='production_box_gemm_gto')
 a = ap.parse_args()
 mol = gto.M(atom=read_xyz(a.mol), basis=a.basis, verbose=0)
 mf = dft.RKS(mol, xc='PBE').density_fit()
 mf.grids.level = 2
-apply_gpu_profile(mf, a.profile)
+apply_gpu_profile(mf, a.profile, df_build_mode=a.df)
 if a.old:
     mf.conv_tol, mf.conv_tol_grad, mf.conv_check, mf.dm_extrapolation = 1e-6, 1e-5, True, 0
 # own generator: runs that differ only in SCF settings must start from identical velocities

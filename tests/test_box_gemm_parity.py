@@ -341,3 +341,70 @@ def test_full_force_gpu_nuclear_attraction(case, on_gpu, monkeypatch):
     # outside grad_elec the public pieces are unchanged
     assert abs(g.hcore_generator(mf.mol)(0) - ref.hcore_generator(mf.mol)(0)).max() == 0
     assert abs(mf.nuc_grad_method().kernel(atmlst=[2, 0]) - f[[2, 0]]).max() < 1e-5 or case == 'extra_hcore'
+
+
+@pytest.mark.parametrize('case', CASES)
+def test_direct_j(case):
+    # J without stored int3c2e: full density, increments, non-symmetric and stacked densities
+    mol, _, dm, _ = system(case)
+    ref, d = dft.RKS(mol, xc='PBE').density_fit(), dft.RKS(mol, xc='PBE').density_fit()
+    ref.with_df.build_j_only()
+    d.with_df.build_j_direct()
+    rng = np.random.default_rng(0)
+    for i in range(4):
+        x = dm + (1e-2 * rng.normal(size=dm.shape) * abs(dm) if i else 0)
+        j = d.get_j(mol, x)
+        assert abs(j - ref.get_j(mol, x)).max() < 5e-7
+        assert abs(j - j.T).max() < 1e-13
+    two = np.array([dm, .5 * dm])
+    assert abs(d.get_j(mol, two) - ref.get_j(mol, two)).max() < 5e-7
+    dj = d.with_df._j_direct
+    dj.CUTOFF, dj.FP64_CUT, dj.dm = 1e-14, 0, None  # all FP64, from scratch
+    assert abs(d.get_j(mol, dm) - ref.get_j(mol, dm)).max() < 1e-10
+
+
+def test_direct_j_long_increment_chain():
+    mol, _, dm, _ = system('benzene_dz')
+    mf = dft.RKS(mol, xc='PBE').density_fit()
+    mf.with_df.build_j_direct()
+    for i in range(45):  # passes MAX_INCREMENTS twice
+        j = mf.get_j(mol, dm * (1 + .01 * np.sin(i)))
+    ref = dft.RKS(mol, xc='PBE').density_fit()
+    ref.with_df.build_j_only()
+    assert abs(j - ref.get_j(mol, dm * (1 + .01 * np.sin(44)))).max() < 5e-7
+
+
+def test_direct_j_linear_dependent_aux():
+    mol = system('h2o_dz')[0]
+    aux = {'O': gto.basis.load('def2-universal-jfit', 'O'), 'H': gto.basis.load('def2-universal-jfit', 'H')}
+    aux['O'] = aux['O'] + aux['O'][:3]  # duplicated shells: singular metric
+    dm, js = np.asarray(dft.RKS(mol).get_init_guess(key='minao')), []
+    for build in ('build_j_only', 'build_j_direct'):
+        mf = dft.RKS(mol, xc='PBE').density_fit(auxbasis=aux)
+        getattr(mf.with_df, build)()
+        js.append(mf.get_j(mol, dm))
+    assert abs(js[0] - js[1]).max() < 5e-7
+
+
+def test_direct_j_scf_forces_and_mode_choice():
+    from pyscf.OpenCL.gpu_profiles import prepare_df_for_scf
+    from pyscf.OpenCL.j_engine import use_direct_j
+    from pyscf.df import addons
+    res = []
+    for mode in ('j_only', 'j_direct'):
+        mf = benzene_mf()
+        apply_gpu_profile(mf, 'production_box_gemm_gto', df_build_mode=mode)
+        scan = mf.nuc_grad_method().as_scanner()
+        for z in (0, .05):
+            r = mf.mol.atom_coords() * (1 + z)
+            e, f = scan(mf.mol.set_geom_(r, unit='Bohr', inplace=False))
+            res.append((e, f))
+            assert (scan.base.with_df._j_direct is None) == (mode == 'j_only')
+    for a, b in zip(res[:2], res[2:]):
+        assert a[0] == pytest.approx(b[0], abs=1e-5)
+        assert abs(a[1] - b[1]).max() < 3e-5
+    mol = benzene_mf().mol
+    assert not use_direct_j(mol, addons.make_auxmol(mol, 'def2-universal-jfit'))  # small: stored integrals are faster
+    hyb = benzene_mf('PBE0')
+    prepare_df_for_scf(hyb, build_mode='j_direct')
+    assert hyb.with_df._j_direct is None and hyb.with_df._cderi is not None

@@ -310,6 +310,8 @@ def get_jk(dfobj, dm, hermi=0, with_j=True, with_k=True, direct_scf_tol=1e-13):
 
 def _get_jk_cpu(dfobj, dm, hermi=0, with_j=True, with_k=True, direct_scf_tol=1e-13):
     assert (with_j or with_k)
+    if not with_k and getattr(dfobj, '_j_direct', None) is not None:
+        return dfobj._j_direct.get_j(dm), None
     if not with_k and getattr(dfobj, '_j_only', None) is not None:
         return get_j_only(dfobj, dm), None
     if (not with_k and not dfobj.mol.incore_anyway and
@@ -445,6 +447,13 @@ def _get_jk_cpu(dfobj, dm, hermi=0, with_j=True, with_k=True, direct_scf_tol=1e-
     logger.timer(dfobj, 'df vj and vk', *t0)
     return vj, vk
 
+def solve_metric(metric, kind, rho):
+    '''(P|Q)^-1 rho with the factor from ``DF._factor_metric``.'''
+    if kind == 'cd':
+        return scipy.linalg.cho_solve(metric, rho, check_finite=False)
+    return metric.T.dot(metric.dot(rho))
+
+
 def get_j_only(dfobj, dm):
     '''J = I^T (V^-1 (I D)) from the raw tensor of ``DF.build_j_only()``.'''
     j3c, metric, kind = dfobj._j_only
@@ -456,10 +465,7 @@ def get_j_only(dfobj, dm):
     idx = numpy.arange(nao)
     dmtril[:,idx*(idx+1)//2+idx] *= .5
     d = dmtril.dot(j3c.T)
-    if kind == 'cd':
-        c = scipy.linalg.cho_solve(metric, d.T, check_finite=False).T
-    else:
-        c = d.dot(metric.T).dot(metric)
+    c = solve_metric(metric, kind, d.T).T
     return lib.unpack_tril(c.dot(j3c), 1).reshape(dms.shape)
 
 

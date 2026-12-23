@@ -278,6 +278,17 @@ def aux_dists(auxmol, coef):
     return out
 
 
+def nuc_dist(mol, q=1e13, q_eff=1e2):
+    '''Nuclei as point charges: s Gaussians of exponent q; bounds use q_eff (the self-repulsion of a point diverges).'''
+    Z, n = mol.atom_charges().astype(float), mol.natm
+    h = (Z * (q / pi)**1.5)[:, None]
+    gp = shift(0, h)
+    x = _Dist(0, mol.atom_coords(), np.full(n, q), h, None, gp=gp, ia=np.arange(n))
+    pe, f = np.full(n, q_eff), (q_eff / q)**1.5
+    x.qs, x.qt = schwarz(0, pe, h * f), schwarz(1, pe, gp[0] * f)
+    return x
+
+
 def _buffers(ctx, x, role, real):
     '''Device copies sorted by bound. role 's': source of order L; 't': target.'''
     import pyopencl as cl
@@ -338,16 +349,22 @@ def max_order(mol, auxmol):
     return 1 + k + max(2 * l, k)
 
 
-def df_j_force(mol, auxmol, dm, coef, aux_response=True, cutoff=CUTOFF, fp64_cut=FP64_CUT):
-    '''dE_J/dR (natm,3) at fixed dm and fitted coefficients coef = (P|Q)^-1 (Q|ij) D_ij.'''
+def use_gpu(mol, auxmol):
+    '''Is the GPU faster than the screened CPU code, and the angular momentum supported?'''
+    return mol.nao**2 * auxmol.nao > 2e6 and max_order(mol, auxmol) <= MAX_L
+
+
+def df_j_force(mol, auxmol, dm, coef, aux_response=True, cutoff=CUTOFF, fp64_cut=FP64_CUT, nuc=False):
+    '''dE_J/dR (natm,3) at fixed dm and fitted coefficients coef = (P|Q)^-1 (Q|ij) D_ij; nuc: plus d Tr(D V_nuc)/dR.'''
     pairs, aux = ao_pair_dists(mol, np.asarray(dm)), aux_dists(auxmol, coef)
+    nuclei = [nuc_dist(mol)] if nuc else []
     de = np.zeros((mol.natm, 3))
 
     def add(ia, f):
         for x in range(3):
             de[:, x] += np.bincount(ia, weights=f[x], minlength=mol.natm)
     for t in pairs:
-        V = potential(t, [(1, s) for s in aux], cutoff, fp64_cut)
+        V = potential(t, [(1, s) for s in aux] + [(-1, s) for s in nuclei], cutoff, fp64_cut)
         fa, fp = (np.einsum('xni,ni->xn', t.extra[k], V) for k in ('ga', 'gp'))
         add(t.extra['ia'], fa)
         add(t.extra['ib'], fp - fa)
@@ -355,4 +372,7 @@ def df_j_force(mol, auxmol, dm, coef, aux_response=True, cutoff=CUTOFF, fp64_cut
         for t in aux:
             V = potential(t, [(1, s) for s in pairs] + [(-1, s) for s in aux], cutoff, fp64_cut)
             add(t.extra['ia'], np.einsum('xni,ni->xn', t.extra['gp'], V))
+    for t in nuclei:
+        V = potential(t, [(-1, s) for s in pairs], cutoff, fp64_cut)
+        add(t.extra['ia'], np.einsum('xni,ni->xn', t.extra['gp'], V))
     return de

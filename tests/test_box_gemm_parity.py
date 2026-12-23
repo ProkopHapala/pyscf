@@ -314,3 +314,30 @@ def test_dm_extrapolation_scanner():
     for (e0, _), (e6, _) in zip(res[0], res[6]):
         assert e6 == pytest.approx(e0, abs=1e-8)
     assert res[6][5][1] < res[0][5][1]
+
+
+def benzene_mf(xc='PBE', **kw):
+    mol = gto.M(atom=system('benzene_dz')[0].atom, unit=system('benzene_dz')[0].unit, basis='ccpvdz', verbose=0, **kw)
+    mf = dft.RKS(mol, xc=xc).density_fit()
+    mf.grids.level = 1
+    return mf
+
+
+@pytest.mark.parametrize('case,on_gpu', (('PBE', True), ('PBE0', False), ('finite_nuclei', False), ('extra_hcore', False)))
+def test_full_force_gpu_nuclear_attraction(case, on_gpu, monkeypatch):
+    mf = benzene_mf('PBE0' if case == 'PBE0' else 'PBE', **({'nucmod': 'G'} if case == 'finite_nuclei' else {}))
+    apply_gpu_profile(mf, 'production_box_gemm_gto', **({'xc_eval': 'cpu'} if case == 'PBE0' else {}))
+    mf.kernel()
+    ref = mf.nuc_grad_method()
+    ref.grids = mf.grids.copy()  # not the grids of the GPU plan -> CPU path
+    g = mf.nuc_grad_method()
+    if case == 'extra_hcore':
+        for x in (g, ref):
+            monkeypatch.setattr(x, 'get_hcore', lambda mol=None, f=x.get_hcore: 1.01 * f(mol))
+    assert g._gpu_nuc() == on_gpu and not ref._gpu_nuc()
+    f = g.kernel()
+    assert abs(f - ref.kernel()).max() < 1e-5
+    assert not g._nuc_in_veff
+    # outside grad_elec the public pieces are unchanged
+    assert abs(g.hcore_generator(mf.mol)(0) - ref.hcore_generator(mf.mol)(0)).max() == 0
+    assert abs(mf.nuc_grad_method().kernel(atmlst=[2, 0]) - f[[2, 0]]).max() < 1e-5 or case == 'extra_hcore'

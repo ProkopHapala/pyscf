@@ -26,6 +26,7 @@
 import numpy
 from pyscf import lib
 from pyscf.lib import logger
+from pyscf.grad import rhf as rhf_grad
 from pyscf.grad import rks as rks_grad
 from pyscf.df.grad import rhf as df_rhf_grad
 
@@ -52,7 +53,7 @@ def get_veff(ks_grad, mol=None, dm=None):
             if ks_grad.auxbasis_response:
                 aux = aux_jk
         else:
-            de += df_rhf_grad.get_j_force(ks_grad, mol, dm, engine='auto')
+            de += df_rhf_grad.get_j_force(ks_grad, mol, dm, engine='gpu' if ks_grad._nuc_in_veff else 'auto', nuc=ks_grad._nuc_in_veff)
             veff = numpy.zeros((3,) + numpy.shape(dm))
         return lib.tag_array(veff, exc1_grid=None, exc1_atom=de, aux=aux)
 
@@ -157,6 +158,38 @@ class Gradients(rks_grad.Gradients):
     get_j = df_rhf_grad.Gradients.get_j
     get_k = df_rhf_grad.Gradients.get_k
     get_veff = get_veff
+
+    _nuc_in_veff = False  # True only inside grad_elec, when get_veff forms the nuclear attraction force together with J on the GPU
+
+    def _gpu_nuc(self):
+        mf, mol = self.base, self.mol
+        auxmol = getattr(mf.with_df, 'auxmol', None)
+        if (auxmol is None or rks_grad._gpu_xc_plan(self, rks_grad._initialize_grids(self)[0]) is None or mf._numint.libxc.is_hybrid_xc(mf.xc)
+            or getattr(mf, 'with_x2c', None) or mol.has_ecp() or mol._pseudo or mol.nucmod
+            or getattr(self.get_hcore, '__func__', None) is not rhf_grad.GradientsBase.get_hcore):  # e.g. QM/MM adds its own terms
+            return False
+        from pyscf.OpenCL.j_engine import use_gpu
+        return use_gpu(mol, auxmol)
+
+    def grad_elec(self, *args, **kwargs):
+        self._nuc_in_veff = self._gpu_nuc()
+        try:
+            return rks_grad.Gradients.grad_elec(self, *args, **kwargs)
+        finally:
+            self._nuc_in_veff = False
+
+    def hcore_generator(self, mol=None):
+        if not self._nuc_in_veff:
+            return rks_grad.Gradients.hcore_generator(self, mol)
+        mol = self.mol if mol is None else mol
+        h1 = -mol.intor('int1e_ipkin', comp=3)
+        aoslices = mol.aoslice_by_atom()
+        def hcore_deriv(atm_id):
+            p0, p1 = aoslices[atm_id,2:]
+            v = numpy.zeros_like(h1)
+            v[:,p0:p1] = h1[:,p0:p1]
+            return v + v.transpose(0,2,1)
+        return hcore_deriv
 
     def extra_force(self, atom_id, envs):
         e1 = rks_grad.Gradients.extra_force(self, atom_id, envs)

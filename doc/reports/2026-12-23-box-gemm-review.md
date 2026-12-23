@@ -189,3 +189,37 @@ Whole step (`bench_md_steps.py`, median of 3 warm steps, SCF 4 threads, forces 8
 Total PTCDA force vs the CPU code at the same density: 1.1e-6 Ha/bohr.
 
 Next target: the SCF, now about half of the step.
+
+## 11. Fewer SCF cycles, nuclear attraction forces on the GPU
+
+**Stopping at the noise floor.** With `conv_tol=1e-6`, `conv_tol_grad=1e-5` the last 5-8 cycles on PTCDA only followed FP32 noise (E jitters by ~1e-6 Ha; the GPU Fock matrix differs from FP64 by 5.7e-5 in |g|). The box profiles now share `BOX_SCF_KW`: `conv_tol=1e-5`, `conv_tol_grad=5e-5`, `conv_check=False`. `conv_check` is one extra undamped diagonalization; on PTCDA it raised the force error from 8e-6 to 3e-5 Ha/bohr.
+
+**Initial density** (`pyscf/scf/dm_extrapolate.py`, `mf.dm_extrapolation = 6`, on in the box profiles, off elsewhere). The new overlap matrix is fitted as a combination of the last 6; the same weights combine the Loewdin densities, then McWeeny purification. No constant time step is needed. If the result is far from idempotent (geometry jump) the last density is used, and this is logged. **Only scanners use it** (`mf.as_scanner()`, `mf.nuc_grad_method().as_scanner()`, `pyscf.md`, geometry optimizers).
+
+Replay of a 300 K, 1 fs PTCDA trajectory, mean cycles over the last 5 of 10 steps, errors vs tight convergence:
+
+| Setting | cycles | max dF (Ha/bohr) |
+|---|---:|---:|
+| before | 12.8 | 3.1e-6 |
+| extrapolation, old thresholds | 9.0 | 2.9e-6 |
+| extrapolation, new thresholds, `conv_check=True` | 5.4 | 2.9e-5 |
+| **extrapolation, new thresholds, `conv_check=False`** | **5.0** | **8.4e-6** |
+
+**Energy drift** (benzene, 250 fs NVE, identical start): -1.8 uHa/atom/ps relative to tight convergence, ~0.2 K/ps; old settings -0.15. For long NVE runs set `mf.conv_tol_grad = 1e-5` after the profile (6.5 cycles at 7e-6, vs 9.1 before). PTCDA drift was not measured: the runs were too short.
+
+**Nuclear attraction force.** 38 `int1e_iprinv` calls took ~260 ms per PTCDA step. The J engine now treats nuclei as s Gaussians of exponent 1e13 (error <= 1e-8 on PTCDA). Used inside `grad_elec` only, together with the GPU J force; ECP, X2C, finite nuclei, hybrids and classes that override `get_hcore` (QM/MM) keep the CPU code.
+
+`bench_md_nve.py`, 4 CPU threads for everything, median of steps 8+:
+
+| System | after section 10 | now |
+|---|---:|---:|
+| PTCDA 6-31g | 2616 ms, 12.9 cycles | 1590-1670 ms, 5.4 cycles |
+| benzene cc-pVDZ | 331 ms, 9.1 cycles | 269 ms, 5.0 cycles |
+
+Total PTCDA force vs CPU code at the same density: 1.2e-6 Ha/bohr.
+
+**Timing caveat.** The GPU sometimes runs the same XC call in ~110 ms instead of ~48 ms for several seconds, at unchanged reported clocks. Seen three times, not reproduced on demand, cause unknown. Repeat a benchmark that looks 2x slow.
+
+**Upstream quirk.** `md.set_seed()` does not affect `MaxwellBoltzmannVelocity` (its default `rng` is bound at import); pass `rng=` for reproducible velocities.
+
+Remaining PTCDA step: CPU int3c2e in the setup ~460 ms, SCF ~400 ms, forces ~500 ms.

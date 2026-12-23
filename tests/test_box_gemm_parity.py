@@ -277,3 +277,40 @@ def test_j_engine_fp64_far_centers():
     a = je.aux_dists(aux, c)
     e = sum(np.einsum('ni,ni', t.h, je.potential(t, [(1, s) for s in a], 1e-16, 0)[:, :je.nherm(t.L)]) for t in a)
     assert e == pytest.approx(c.dot(aux.intor('int2c2e')).dot(c), rel=1e-11)
+
+
+def h2o(x, basis='ccpvdz'):
+    return gto.M(atom=[('O', (0, 0, 0)), ('H', (0, .757 + x, .587)), ('H', (0, -.757, .587 - .5 * x))], basis=basis, verbose=0)
+
+
+@pytest.mark.parametrize('kind', (dft.RKS, dft.UKS))
+def test_dm_extrapolation_guess(kind):
+    # smooth path: the extrapolated density must be far closer than the last one, and a proper density
+    from pyscf.scf.dm_extrapolate import DMExtrapolator
+    ex, err = DMExtrapolator(5), []
+    for i in range(7):
+        mf = kind(h2o(.01 * i), xc='PBE').density_fit().run(conv_tol=1e-11)
+        s, dm = mf.get_ovlp(), mf.make_rdm1()
+        d0 = ex.guess(s)
+        assert (d0 is None) == (i == 0)
+        if i:
+            assert np.einsum('...ij,ji', d0, s).sum() == pytest.approx(10, abs=1e-6)
+            x = abs(ex._sh @ (d0 - dm) @ ex._sh).max(), abs(ex._sh @ dm @ ex._sh / (2 if dm.ndim == 2 else 1) - ex.hist[-1][1]).max()
+            err.append(x)
+        ex.push(dm)
+    assert len(ex.hist) == 5
+    assert err[-1][0] < .05 * err[-1][1]
+
+
+def test_dm_extrapolation_scanner():
+    # same energies with fewer cycles; a geometry jump and a new basis must not break it
+    path = [.01 * i for i in range(6)] + [.4, 0.]
+    res = {}
+    for n in (0, 6):
+        mf = dft.RKS(h2o(0), xc='PBE').density_fit()
+        mf.dm_extrapolation, mf.conv_tol = n, 1e-10
+        scan = mf.as_scanner()
+        res[n] = [(scan(h2o(x)), scan.cycles) for x in path] + [(scan(h2o(0, '631g')), scan.cycles)]
+    for (e0, _), (e6, _) in zip(res[0], res[6]):
+        assert e6 == pytest.approx(e0, abs=1e-8)
+    assert res[6][5][1] < res[0][5][1]

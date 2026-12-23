@@ -1599,6 +1599,10 @@ class SCF_Scanner(lib.SinglePointScanner):
     def __init__(self, mf_obj):
         self.__dict__.update(mf_obj.__dict__)
         self._last_mol_fp = mf_obj.mol.ao_loc
+        self._dm_extrapolator = None
+        if mf_obj.dm_extrapolation:
+            from pyscf.scf.dm_extrapolate import DMExtrapolator
+            self._dm_extrapolator = DMExtrapolator(mf_obj.dm_extrapolation)
 
     def __call__(self, mol_or_geom, **kwargs):
         if isinstance(mol_or_geom, gto.MoleBase):
@@ -1609,7 +1613,8 @@ class SCF_Scanner(lib.SinglePointScanner):
         # Cleanup intermediates associated to the previous mol object
         self.reset(mol)
 
-        if 'dm0' in kwargs:
+        user_dm0 = 'dm0' in kwargs
+        if user_dm0:
             dm0 = kwargs.pop('dm0')
         elif self.mo_coeff is None:
             dm0 = None
@@ -1626,8 +1631,17 @@ class SCF_Scanner(lib.SinglePointScanner):
                 dm0 = self.make_rdm1()
             elif self.chkfile and h5py.is_hdf5(self.chkfile):
                 dm0 = self.from_chk(self.chkfile)
+        extrap = self._dm_extrapolator
+        if extrap is not None:
+            if not numpy.array_equal(self._last_mol_fp, mol.ao_loc):
+                extrap.hist = []
+            dm_extrap = extrap.guess(self.get_ovlp(mol), self)
+            if dm_extrap is not None and not user_dm0:
+                dm0 = dm_extrap
         self.mo_coeff = None  # To avoid last mo_coeff being used by SOSCF
         e_tot = self.kernel(dm0=dm0, **kwargs)
+        if extrap is not None and self.converged:
+            extrap.push(self.make_rdm1())
         self._last_mol_fp = mol.ao_loc
         return e_tot
 
@@ -1741,6 +1755,7 @@ class SCF(lib.StreamObject):
     direct_scf = getattr(__config__, 'scf_hf_SCF_direct_scf', True)
     direct_scf_tol = getattr(__config__, 'scf_hf_SCF_direct_scf_tol', 1e-13)
     conv_check = getattr(__config__, 'scf_hf_SCF_conv_check', True)
+    dm_extrapolation = 0  # scanners: number of previous geometries used for the initial density, 0 = last density (scf/dm_extrapolate.py)
 
     callback = None
 
@@ -1748,7 +1763,7 @@ class SCF(lib.StreamObject):
         'conv_tol', 'conv_tol_grad', 'conv_tol_cpscf', 'max_cycle', 'init_guess',
         'sap_basis', 'DIIS', 'diis', 'diis_space', 'diis_damp', 'diis_start_cycle',
         'diis_file', 'diis_space_rollback', 'damp', 'level_shift',
-        'direct_scf', 'direct_scf_tol', 'conv_check', 'callback',
+        'direct_scf', 'direct_scf_tol', 'conv_check', 'dm_extrapolation', 'callback',
         'mol', 'chkfile', 'mo_energy', 'mo_coeff', 'mo_occ',
         'e_tot', 'converged', 'cycles', 'scf_summary', 'opt',
         'disp', 'disp_with_3body',

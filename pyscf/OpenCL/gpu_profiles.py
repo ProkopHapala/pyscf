@@ -33,6 +33,10 @@ from dataclasses import replace
 # Profile record keys:
 #   label, description, mf_backend, df_backend, xc_path, setup_kw, scf_kw, accuracy
 
+# |g| is what limits forces (max|dF| ~ 1e-5 at 5e-5); E has ~2e-6 Ha FP32 noise, so a tighter conv_tol only adds cycles.
+# conv_check is an extra undamped diagonalization: costs a cycle and makes the forces of small-gap molecules worse.
+BOX_SCF_KW = {'conv_tol': 1e-5, 'conv_tol_grad': 5e-5, 'conv_check': False, 'dm_extrapolation': 6, 'overlap_j_xc': True}
+
 GPU_PROFILES = {
     'cpu_reference': {
         'label': 'cpu_reference',
@@ -169,7 +173,7 @@ GPU_PROFILES = {
         'gpu_grids': True,
         'xc_path': 'onthefly',
         'setup_kw': {'xc_eval': 'gpu', 'gpu_xc': 'auto', 'rho_mode': 'box_gemm', 'vmat_mode': 'box_gemm', 'vmat_grid_splits': 256},
-        'scf_kw': {'conv_tol': 1e-6, 'conv_tol_grad': 1e-5, 'overlap_j_xc': True},
+        'scf_kw': BOX_SCF_KW,
         'accuracy': {
             'vxc_max_vs_cpu': '~1e-6 (physical DM), ~3e-5 (random DM)',
             'energy_note': 'Kernels: box_gemm.cl (rho_gga_box_gemm + vmat_gga_box_gemm) + reduce_split_vmat',
@@ -185,7 +189,7 @@ GPU_PROFILES = {
         'gpu_grids': True,
         'xc_path': 'onthefly',
         'setup_kw': {'xc_eval': 'gpu', 'gpu_xc': 'auto', 'rho_mode': 'box_gemm_gto', 'vmat_mode': 'box_gemm_gto', 'vmat_grid_splits': 256},
-        'scf_kw': {'conv_tol': 1e-6, 'conv_tol_grad': 1e-5, 'overlap_j_xc': True},
+        'scf_kw': BOX_SCF_KW,
         'accuracy': {
             'vxc_max_vs_cpu': 'expected ~1e-6 (f32 machine precision; verify native_exp2 parity)',
             'energy_note': 'Kernels: box_gemm.cl (-DGTO_FAST_EXP=1) + reduce_split_vmat; skips Hermite setup.',
@@ -201,7 +205,7 @@ GPU_PROFILES = {
         'gpu_grids': True,
         'xc_path': 'onthefly',
         'setup_kw': {'xc_eval': 'gpu', 'gpu_xc': 'auto', 'rho_mode': 'box_gemm_gto_exact', 'vmat_mode': 'box_gemm_gto_exact', 'vmat_grid_splits': 256},
-        'scf_kw': {'conv_tol': 1e-6, 'conv_tol_grad': 1e-5, 'overlap_j_xc': True},
+        'scf_kw': BOX_SCF_KW,
         'accuracy': {
             'vxc_max_vs_cpu': '~1e-6 (exact f32 exp2)',
             'energy_note': 'Kernels: box_gemm.cl (exp2) + reduce_split_vmat.',

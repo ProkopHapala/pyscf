@@ -121,7 +121,7 @@ Profiled PTCDA SCF (1641 ms, 27 XC calls): GPU computing rho and the potential m
 
 Sections 1-7 were measured with the C libraries of a pip-installed PySCF **2.11.0** under the Python code of this repo (2.13.1), through a silent fallback. All libraries are now built from `pyscf/lib` (commands in `AGENTS.md`), and `pyscf/__init__.py` no longer adds a pip-installed pyscf to the package path; a missing library raises.
 
-This fixed the forces: `libccsdt` and `CVHFgrad_{j,k}_prescreen` were missing in 2.11.0. All 6 failures in the four `pyscf/df/test` files run are gone (41/41), plus 114/114 in `test_rks` (grad), `test_rhf`, `test_numint`, `test_libxc`. `compact_gpu`'s `GTOnr3c_compact_drv` is available again.
+This fixed two crashes, forces and plain (non-DF) `RKS` SCF: `libccsdt` and `CVHFgrad_{j,k}_prescreen` were missing in 2.11.0. All 6 failures in the four `pyscf/df/test` files run are gone (41/41), plus 114/114 in `test_rks` (grad), `test_rhf`, `test_numint`, `test_libxc`. `compact_gpu`'s `GTOnr3c_compact_drv` is available again.
 
 PTCDA 6-31g with the repo libraries (`bench_md_steps.py`): setup 1984 -> 805 ms, step without forces 2975 -> 1855 ms.
 
@@ -129,4 +129,4 @@ GPU time in one PTCDA XC call: 46.1 ms wall, of which 43.7 ms are kernels execut
 
 `eigh` stays at 13-16 ms per call inside the SCF with and without the MKL `LD_PRELOAD` of the shell, so the preload is not the cause of the slowdown.
 
-**Forces dominate the real MD step.** One PTCDA force evaluation takes 12-13 s at 4 threads (11.5 s at 12): `df/grad/rhf.py:get_j` 6.6 s (6.2 s of it derivative int3c2e) and `grad/rks.py:get_vxc` 6.1 s, all on the CPU. Benzene cc-pVDZ forces from the GPU SCF match the CPU to 4.4e-6 Ha/Bohr.
+**Forces dominate the real MD step.** One PTCDA force evaluation takes 12-13 s at 4 threads (11.5 s at 12): `df/grad/rhf.py:get_j` 6.6 s (6.2 s of it derivative int3c2e) and `grad/rks.py:get_vxc` 6.1 s, all on the CPU. GPU-built grids carry no AO screening table; adding one brings `get_vxc` from 5.7 to 4.9 s, so screening alone does not solve it. Benzene cc-pVDZ forces from the GPU SCF match the CPU to 4.4e-6 Ha/Bohr.

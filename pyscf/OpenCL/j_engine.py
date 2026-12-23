@@ -15,6 +15,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 
 from pyscf.df.df_jk import solve_metric
+from pyscf.gto.mole import cart2sph
 from .box_gemm import SP_CART_FACTOR, split_coords4
 
 CUTOFF = 1e-10     # skip target/source primitives if sqrt((t|t)) sqrt((s|s)) is below
@@ -67,7 +68,7 @@ def gen_kernel(Lt, Ls):
     c = ['#pragma OPENCL EXTENSION cl_khr_fp64 : enable',
          '__kernel void jpot(__global const float4 *t_pos, __global const REAL *t_exp, __global const float *t_q, int nt,',
          '    __global const float4 *s_pos, __global const REAL *s_exp, __global const float *s_q, __global const REAL *s_h, int ns,',
-         '    __global const REAL *boys, float cut_hi, float cut_lo, __global double *out)', '{',
+         '    __global const REAL *boys, float cut_hi, float cut_lo, double sign, __global double *out)', '{',
          '  const int it = get_global_id(0), ic = get_global_id(1), nc = get_global_size(1);',
          '  if (it >= nt) return;',
          f'  double {", ".join(f"V{i}=0" for i in range(len(tl)))};',
@@ -112,7 +113,7 @@ def gen_kernel(Lt, Ls):
         c.append(f'    V{i} += ' + ' + '.join(f'h{j}*r0_{t[0]+s[0]}_{t[1]+s[1]}_{t[2]+s[2]}' for j, s in enumerate(sl)) + ';')
     c.append('  }')
     c.append(f'  __global double *o = out + ((size_t)ic * nt + it) * {len(tl)};')
-    c += [f'  o[{i}] = V{i};' for i in range(len(tl))]
+    c += [f'  o[{i}] += sign * V{i};' for i in range(len(tl))]
     c.append('}')
     return '\n'.join(c)
 
@@ -172,24 +173,28 @@ def shift(L, h):
     return out
 
 
+def _sparse(rows, cols, vals, shape):
+    return csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=shape)
+
+
 def prim_shells(mol):
-    '''Primitive shells and X (nprim_cart, nao): AO = X^T primitive Cartesians.'''
-    if mol.cart:
-        c2s = np.eye(mol.nao_nr())
-    else:
-        c2s = mol.cart2sph_coeff(normalized='sp')
-    atom, ls, exps, loc, rows = [], [], [], [0], []
-    ic = 0
+    '''Primitive shells and sparse X (nprim_cart, nao): AO = X^T primitive Cartesians.'''
+    atom, ls, exps, loc, rows, cols, vals = [], [], [], [0], [], [], []
+    c2s = {l: np.eye((l + 1) * (l + 2) // 2) if mol.cart else cart2sph(l, normalized='sp') for l in np.unique(mol._bas[:, 1]).tolist()}
+    ao = 0
     for ib in range(mol.nbas):
-        l, nctr = mol.bas_angular(ib), mol.bas_nctr(ib)
-        nc = (l + 1) * (l + 2) // 2
+        l, T = mol.bas_angular(ib), c2s[mol.bas_angular(ib)]
+        nc, nf = T.shape
         cc = np.asarray(mol._libcint_ctr_coeff(ib)) * SP_CART_FACTOR.get(l, 1.0)
-        block = c2s[ic:ic + nctr * nc].reshape(nctr, nc, -1)
-        for a, ck in zip(mol.bas_exp(ib), cc):
-            atom.append(mol.bas_atom(ib)); ls.append(l); exps.append(a); loc.append(loc[-1] + nc)
-            rows.append(np.tensordot(ck, block, axes=1))
-        ic += nctr * nc
-    return np.array(atom), np.array(ls), np.array(exps), np.array(loc), np.vstack(rows)
+        npr, nctr = cc.shape
+        atom += [mol.bas_atom(ib)] * npr; ls += [l] * npr; exps.append(mol.bas_exp(ib))
+        i, k = np.indices((npr * nc, nctr * nf))
+        rows.append((loc[-1] + i).ravel()); cols.append((ao + k).ravel()); vals.append((cc[:, None, :, None] * T[None, :, None, :]).ravel())  # kron(cc, T)
+        loc += [loc[-1] + nc * (n + 1) for n in range(npr)]
+        ao += nctr * nf
+    X = _sparse(rows, cols, vals, (loc[-1], ao))
+    X.eliminate_zeros()
+    return np.array(atom), np.array(ls), np.concatenate(exps), np.array(loc), X
 
 
 def hermite_E(la, lb, a, b, AB):
@@ -218,7 +223,7 @@ def hermite_E(la, lb, a, b, AB):
 def ao_pair_dists(mol, dm, cutoff=1e-13):
     '''AO primitive pairs contracted with dm, one _Dist per L = la+lb; extra: atoms ia, ib and ga (3,n,nherm(L+1)) = d/dA.'''
     atom, ls, exps, loc, X = prim_shells(mol)
-    D = X.dot(dm).dot(X.T)
+    D = (X @ (X @ dm).T).T
     R = mol.atom_coords()
     absD = np.maximum.reduceat(np.maximum.reduceat(abs(D), loc[:-1], axis=0), loc[:-1], axis=1)
     i, j = np.tril_indices(ls.size)
@@ -336,15 +341,14 @@ def _program(ctx, Lt, Ls, real):
     return _kernel_cache[kk], _boys_cache[kb]
 
 
-def potential(target, sources, cutoff=CUTOFF, fp64_cut=FP64_CUT, min_items=16384, deriv=1):
-    '''V (n, nherm(target.L+deriv)) of the listed (sign, _Dist) sources at the target centers.'''
+def launch_potential(target, sources, cutoff=CUTOFF, fp64_cut=FP64_CUT, min_items=16384, deriv=1):
+    '''Start the kernels of potential() and return a function that waits for the result. All sources add up in one device buffer.'''
     import pyopencl as cl
     from . import init_device
     ctx, queue = init_device(quiet=True)
     n, Lt = target.p.size, target.L + deriv
     nchunk = max(1, min(64, min_items // n))  # few targets: split the source loop to fill the GPU
-    V = np.zeros((n, nherm(Lt)))
-    jobs = []
+    out, order = None, None
     for sign, src in sources:
         if Lt + src.L > MAX_L:
             raise NotImplementedError(f'J engine: Hermite order {Lt + src.L} > {MAX_L}')
@@ -353,15 +357,25 @@ def potential(target, sources, cutoff=CUTOFF, fp64_cut=FP64_CUT, min_items=16384
                 continue
             knl, boys = _program(ctx, Lt, src.L, real)
             (tb, order), (sb, _) = _buffers(ctx, target, 't', real), _buffers(ctx, src, 's', real)
-            out = cl.Buffer(ctx, cl.mem_flags.WRITE_ONLY, nchunk * V.nbytes)
-            knl(queue, (-(-n // 64) * 64, nchunk), (64, 1), *tb, np.int32(n), *sb, np.int32(src.p.size), boys, np.float32(hi), np.float32(lo), out)
-            queue.flush()
-            jobs.append((sign, out))
-    host = np.empty((nchunk,) + V.shape)
-    for sign, out in jobs:
-        cl.enqueue_copy(queue, host, out)
-        V[order] += sign * host.sum(axis=0)
-    return V
+            if out is None:
+                out = cl.Buffer(ctx, cl.mem_flags.READ_WRITE, nchunk * n * nherm(Lt) * 8)
+                cl.enqueue_fill_buffer(queue, out, np.float64(0), 0, out.size)
+            knl(queue, (-(-n // 64) * 64, nchunk), (64, 1), *tb, np.int32(n), *sb, np.int32(src.p.size), boys, np.float32(hi), np.float32(lo), np.float64(sign), out)
+    queue.flush()
+
+    def result():
+        V = np.zeros((n, nherm(Lt)))
+        if out is not None:
+            host = np.empty((nchunk,) + V.shape)
+            cl.enqueue_copy(queue, host, out)
+            V[order] = host.sum(axis=0) if nchunk > 1 else host[0]
+        return V
+    return result
+
+
+def potential(*args, **kwargs):
+    '''V (n, nherm(target.L+deriv)) of the listed (sign, _Dist) sources at the target centers.'''
+    return launch_potential(*args, **kwargs)()
 
 
 def max_order(mol, auxmol):
@@ -389,23 +403,18 @@ def df_j_force(mol, auxmol, dm, coef, aux_response=True, cutoff=CUTOFF, fp64_cut
     def add(ia, f):
         for x in range(3):
             de[:, x] += np.bincount(ia, weights=f[x], minlength=mol.natm)
-    for t in pairs:
-        V = potential(t, [(1, s) for s in aux] + [(-1, s) for s in nuclei], cutoff, fp64_cut)
+    # launch everything first, so the GPU works while the host contracts
+    on_pairs = [launch_potential(t, [(1, s) for s in aux] + [(-1, s) for s in nuclei], cutoff, fp64_cut) for t in pairs]
+    on_aux = [launch_potential(t, [(1, s) for s in pairs] + [(-1, s) for s in aux], cutoff, fp64_cut) for t in aux] if aux_response else []
+    on_nuc = [launch_potential(t, [(-1, s) for s in pairs], cutoff, fp64_cut) for t in nuclei]
+    for t, res in zip(pairs, on_pairs):
+        V = res()
         fa, fp = (np.einsum('xni,ni->xn', t.extra[k], V) for k in ('ga', 'gp'))
         add(t.extra['ia'], fa)
         add(t.extra['ib'], fp - fa)
-    if aux_response:
-        for t in aux:
-            V = potential(t, [(1, s) for s in pairs] + [(-1, s) for s in aux], cutoff, fp64_cut)
-            add(t.extra['ia'], np.einsum('xni,ni->xn', t.extra['gp'], V))
-    for t in nuclei:
-        V = potential(t, [(-1, s) for s in pairs], cutoff, fp64_cut)
-        add(t.extra['ia'], np.einsum('xni,ni->xn', t.extra['gp'], V))
+    for t, res in zip((aux if aux_response else []) + nuclei, on_aux + on_nuc):
+        add(t.extra['ia'], np.einsum('xni,ni->xn', t.extra['gp'], res()))
     return de
-
-
-def _sparse(rows, cols, vals, shape):
-    return csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=shape)
 
 
 class DirectJ:
@@ -429,7 +438,7 @@ class DirectJ:
         mol = self.mol
         atom, ls, exps, loc, X = prim_shells(mol)
         R, N = mol.atom_coords(), X.shape[0]
-        w = np.maximum.reduceat(abs(X).max(1), loc[:-1])
+        w = np.maximum.reduceat(abs(X).max(axis=1).toarray().ravel(), loc[:-1])
         i, j = np.tril_indices(ls.size)
         swap = ls[i] < ls[j]
         i, j = np.where(swap, j, i), np.where(swap, i, j)
@@ -465,12 +474,12 @@ class DirectJ:
             ww = np.repeat(w, np.diff(loc))
             bound = schwarz(L, a + b, (abs(S) @ np.outer(ww, ww).ravel()).reshape(-1, nh), upper=True)
             out.append((_Dist(L, P, a + b, np.zeros((iL.size, nh)), bound), S))
-        return out, csr_matrix(X)
+        return out, X
 
     def _aux_maps(self):
         atom, ls, exps, loc, X = prim_shells(self.auxmol)
         R, out = self.auxmol.atom_coords(), []
-        ax = abs(X).max(1)
+        ax = abs(X).max(axis=1).toarray().ravel()
         for l in np.unique(ls):
             s = np.flatnonzero(ls == l)
             p, nh, k = exps[s], nherm(l), np.arange(s.size)
@@ -484,7 +493,7 @@ class DirectJ:
                             rows.append(k * nh + inv[t, u, v]); cols.append(loc[s] + m); vals.append(ex * ey * ez)
             S = _sparse(rows, cols, vals, (s.size * nh, X.shape[0]))
             out.append((_Dist(l, R[atom[s]], p, np.zeros((s.size, nh)), schwarz(l, p, (abs(S) @ ax).reshape(-1, nh), upper=True)), S))
-        return out, csr_matrix(X)
+        return out, X
 
     def _apply(self, targets, sources, x):
         '''sum over orders of S_target^T V[S_source x].'''
@@ -493,7 +502,8 @@ class DirectJ:
             h = (S @ x).reshape(-1, nherm(d.L))
             if h.any():
                 src.append((1, d.with_h(h)))
-        return sum(S.T @ potential(d, src, self.CUTOFF, self.FP64_CUT, deriv=0).ravel() for d, S in targets) if src else 0.
+        jobs = [(S, launch_potential(d, src, self.CUTOFF, self.FP64_CUT, deriv=0)) for d, S in targets] if src else []
+        return sum(S.T @ res().ravel() for S, res in jobs)
 
     def _fit(self, dm):
         rho = self.Xaux.T @ (self._apply(self.aux, self.pairs, (self.X @ (self.X @ dm).T).ravel()) + np.zeros(self.Xaux.shape[0]))

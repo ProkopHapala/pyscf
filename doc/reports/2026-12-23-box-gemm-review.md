@@ -252,3 +252,18 @@ PTCDA 6-31g setup 680 -> 230 ms; J per cycle ~85 ms beside XC (45 ms), ~50 ms al
 Accuracy: J vs stored integrals <= 1.7e-9 in FP64 (PTCDA), 3.8e-9 mixed (up to 7.5e-8 for H2S cc-pVTZ cart); E and forces vs a converged FP64 CPU run, PTCDA: 6.6e-6 Ha, 1.4e-5 Ha/bohr (`j_only`: 8.6e-6, 1.4e-5).
 
 Tried, no gain: a separate OpenCL queue for J.
+
+## 13. PBE polish; Gaussians vs radial splines
+
+**Host overhead of the J engine.** One J increment (PTCDA) spent 13 ms in GPU kernels but 34 ms in total. Now: all sources add up in one device buffer (one read per target instead of one per launch), all kernels are launched before the first read, and the primitive-to-AO map is built sparse (aux map 28 -> 5 ms). J increment 34 -> 23 ms, XC + J per cycle 75 -> 64 ms, forces ~450 -> ~255 ms.
+
+`bench_md_nve.py`, 4 threads, old (b7f347078) and new code alternating, idle CPU:
+
+| System | before | now |
+|---|---|---|
+| PTCDA 6-31g (3 runs each) | 1543 / 1554 / 1608 ms | 1277 / 1354 / 1388 ms |
+| benzene cc-pVDZ (2 runs each) | 253 / 261 ms | 226 / 233 ms |
+
+Tried, no gain: J after XC instead of beside it (69 ms per cycle); submitting the first J stage before XC (70 ms). FP64 threshold 1e-3 instead of 1e-4: not faster, and 8e-7 error in J for H2S cc-pVTZ.
+
+**Gaussians vs splines.** Evaluating AO values alone (`fill_box_phi*`) takes the same time within a few percent: PTCDA 2.2 ms both, benzene cc-pVDZ 0.77 ms both. Whole XC call: PTCDA spline 45-51 ms, GTO 44-47 ms; benzene spline 7.4-8.7 ms, GTO 8.2-9.5 ms. Reasons to prefer GTO are accuracy (PTCDA dExc 5-9e-6 vs 1.0e-4 Ha) and no table setup, not speed. The mean contraction is short (2.42 primitives per Cartesian AO in PTCDA 6-31g); a long contraction would favour the spline, whose cost does not depend on it.

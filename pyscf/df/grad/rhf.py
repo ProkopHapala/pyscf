@@ -30,7 +30,7 @@ from pyscf import lib
 from pyscf import scf
 from pyscf import df
 from pyscf.ao2mo.outcore import balance_partition
-from pyscf.gto.moleintor import getints, make_cintopt
+from pyscf.gto.moleintor import getints, make_cintopt, libcgto
 from pyscf.lib import logger
 from pyscf.grad import rhf as rhf_grad
 from functools import reduce
@@ -329,6 +329,58 @@ def get_j(mf_grad, mol=None, dm=None, hermi=0):
 
     logger.timer(mf_grad, 'df vj', *t0)
     return vj
+
+def get_j_force(mf_grad, mol=None, dm=None, cutoff=1e-12):
+    '''Coulomb contribution to dE/dR, (natm,3): what ``get_j`` gives after contraction with ``dm``, incl. ``.aux``.
+
+    Contracts screened int3c2e_ip1 on the fly instead of storing (3,nao,nao). ``dm`` must be one symmetric matrix.
+    '''
+    if mol is None: mol = mf_grad.mol
+    if dm is None: dm = mf_grad.base.make_rdm1()
+    t0 = (logger.process_clock(), logger.perf_counter())
+    with_df = mf_grad.base.with_df
+    auxmol = with_df.auxmol
+    if auxmol is None:
+        auxmol = df.addons.make_auxmol(with_df.mol, with_df.auxbasis)
+    dm = numpy.asarray(dm, order='C', dtype=numpy.double)
+    nao = mol.nao
+    assert dm.shape == (nao, nao)
+    dm_tril = lib.pack_tril(dm + dm.T)
+    idx = numpy.arange(nao)
+    dm_tril[idx*(idx+1)//2+idx] *= .5
+
+    # c = (P|Q)^-1 (Q|ij) D_ij
+    j2c = auxmol.intor('int2c2e', hermi=1)
+    if getattr(with_df, '_j_only', None) is not None:
+        rho = with_df._j_only[0].dot(dm_tril)  # integrals kept from the SCF
+    else:
+        aux_loc = auxmol.ao_loc
+        get_int3c = _int3c_wrapper(mol, auxmol, 'int3c2e', 's2ij')
+        rho = numpy.hstack([dm_tril.dot(get_int3c((0, mol.nbas, 0, mol.nbas, b0, b1)))
+                            for b0, b1, n in balance_partition(aux_loc, 240)])
+    coef = scipy.linalg.solve(j2c, rho, assume_a='pos')
+
+    pmol = mol + auxmol
+    ip1 = mol._add_suffix('int3c2e_ip1')
+    ao_loc = numpy.append(mol.ao_loc, nao + auxmol.ao_loc[1:]).astype(numpy.int32)
+    diag = numpy.sqrt(abs(j2c.diagonal()))
+    aux_q = numpy.maximum.reduceat(diag, auxmol.ao_loc[:-1])
+    cintopt = make_cintopt(mol._atm, mol._bas, mol._env, ip1)
+    natm = mol.natm
+    de = numpy.zeros((pmol.natm, 3))
+    libcgto.GTOdf_j_ip1_force(
+        getattr(libcgto, ip1), getattr(libcgto, mol._add_suffix('int2e_ip1ip2')),
+        de.ctypes.data_as(ctypes.c_void_p), dm.ctypes.data_as(ctypes.c_void_p), coef.ctypes.data_as(ctypes.c_void_p),
+        aux_q.ctypes.data_as(ctypes.c_void_p), ctypes.c_double(cutoff), ctypes.c_int(mf_grad.auxbasis_response),
+        ctypes.c_int(mol.nbas), ao_loc.ctypes.data_as(ctypes.c_void_p), cintopt,
+        pmol._atm.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(pmol.natm),
+        pmol._bas.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(pmol.nbas), pmol._env.ctypes.data_as(ctypes.c_void_p))
+    de = de[:natm] + de[natm:]  # pmol lists the atoms twice: AO shells, then auxiliary shells
+    if mf_grad.auxbasis_response:
+        g = numpy.einsum('p,xpq,q->xp', coef, auxmol.intor('int2c2e_ip1', aosym='s1'), coef, optimize=True)
+        de += numpy.array([g[:,p0:p1].sum(axis=1) for p0, p1 in auxmol.aoslice_by_atom()[:,2:]])
+    logger.timer(mf_grad, 'df J force', *t0)
+    return de
 
 def _int3c_wrapper(mol, auxmol, intor, aosym):
     ''' Convenience wrapper for getints '''

@@ -566,7 +566,7 @@ def _ensure_splitk_tile_config(setup_kw, quiet=True):
 
 
 def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
-                      df_storage=None, require_df_incore=False, df_build_mode=None, xc_eval=None):
+                      df_storage=None, require_df_incore=False, df_build_mode=None, xc_eval=None, keep_scf_kw=False):
     '''Configure mf and prepare invariant XC/DF state before SCF.
 
     With ``setup=True``, grids, GPU XC state, DF tensors, and GPU DF-J
@@ -579,11 +579,13 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
     ``compact_gpu``. Profile key ``df_build_mode`` is used when this arg is None.
     ``xc_eval='cpu'`` overrides the profile: rho/vmat on GPU, functional by CPU
     libxc. Required for anything but PBE.
+    ``keep_scf_kw``: leave conv_tol etc. of ``mf`` alone (used when rebuilding after ``mf.reset(mol)``).
     '''
     from pyscf.OpenCL.box_gemm import build_grids_gpu, can_build_grids_gpu
     prof = get_profile(name)
     mf.backend = prof['mf_backend']
-    apply_scf_kw(mf, prof.get('scf_kw', {}))
+    if not keep_scf_kw:
+        apply_scf_kw(mf, prof.get('scf_kw', {}))
     df_backend = prof.get('df_backend')
     mode = df_build_mode if df_build_mode is not None else prof.get('df_build_mode')
     if mode is not None:
@@ -628,6 +630,8 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
         prepare_df_for_scf(mf, storage=df_storage, require_incore=require_df_incore,
                            build_mode=mode)
     mf._gpu_profile_name = name
+    if setup:
+        mf._gpu_profile_args = dict(name=name, df_storage=df_storage, require_df_incore=require_df_incore, df_build_mode=df_build_mode, xc_eval=xc_eval)
     return mf
 
 

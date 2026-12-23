@@ -130,3 +130,34 @@ GPU time in one PTCDA XC call: 46.1 ms wall, of which 43.7 ms are kernels execut
 `eigh` stays at 13-16 ms per call inside the SCF with and without the MKL `LD_PRELOAD` of the shell, so the preload is not the cause of the slowdown.
 
 **Forces dominate the real MD step.** One PTCDA force evaluation takes 12-13 s at 4 threads (11.5 s at 12): `df/grad/rhf.py:get_j` 6.6 s (6.2 s of it derivative int3c2e) and `grad/rks.py:get_vxc` 6.1 s, all on the CPU. GPU-built grids carry no AO screening table; adding one brings `get_vxc` from 5.7 to 4.9 s, so screening alone does not solve it. Benzene cc-pVDZ forces from the GPU SCF match the CPU to 4.4e-6 Ha/Bohr.
+
+## 9. Forces
+
+**XC force on the GPU** (`XCGridPlan.nr_rks_xc_force`, kernel `force_gga_box_gemm_gto`). The CPU code builds a (3,nao,nao) matrix and contracts it afterwards. The kernel forms the force directly:
+
+    F_A = -2 sum_g sum_{i in A} [ Z_i grad(phi_i) + X_i grad(w.grad(phi_i)) ],   X = D phi,   Z = D (2 w0 phi + w.grad(phi))
+
+so it needs two GEMMs per box and only per-AO sums return to the host, which adds them per atom in FP64. All three `box_gemm*` profiles use it, with the GTO evaluator (second derivatives). No grid response, same as the CPU default.
+
+**Coulomb force on the CPU, not GPU** (`df/grad/rhf.py:get_j_force`, C routine `GTOdf_j_ip1_force`). Screened `int3c2e_ip1` is contracted on the fly. The auxiliary-basis response follows from translational invariance, so `int3c2e_ip2` is not computed, and the SCF's raw int3c2e is reused. Differs from the old code by 2.4e-10 Ha/bohr (PTCDA, cutoff 1e-12).
+
+`df/grad/rks.py:get_veff` uses both when the SCF holds a box_gemm plan for the same `mol` and `grids`. The per-atom result is in the `exc1_atom` tag; **the returned matrix then holds only the hybrid J/K part**. Hybrids use the GPU XC force and the old CPU J/K. Everything else (UKS, `grid_response`, NLC, no density fitting, other profiles) uses the CPU code as before.
+
+| PTCDA 6-31g | CPU before | now |
+|---|---:|---:|
+| XC force, 4 threads | 4570 ms | 82 ms (force kernel 39 ms, density 18 ms) |
+| J force, 4 threads | 5786 ms | 2362 ms |
+| J force, 8 / 12 threads | - | 1.6-1.8 s / 1.3-1.5 s |
+
+Whole step, `bench_md_steps.py`, median of 3 warm steps, SCF 4 threads, forces 8 threads. Run-to-run spread is about 20%:
+
+| System | setup | SCF | forces | total |
+|---|---:|---:|---:|---:|
+| PTCDA 6-31g | 1944 -> 869 | 1078 -> 1315 | 11754 -> 2951 | 14.9 -> 5.1 s |
+| benzene cc-pVDZ | 135 -> 86 | 200 -> 152 | 803 -> 177 | 1138 -> 395 ms |
+
+**Split coordinates.** The first version was off by 5.7e-5 Ha/bohr on PTCDA. An FP64 CPU run with only the coordinates rounded to FP32 gave the same error, so the kernels were not at fault: at |x| ~ 10 bohr FP32 is off by ~5e-7. All box kernels now use hi + lo coordinates. XC force error: 1.5e-6 (PTCDA), 7e-7 (benzene). Cost: ~5% per SCF XC call on PTCDA (44.2 -> 46.5 ms), ~8% on benzene cc-pVDZ.
+
+**Fixed: stale geometry.** `mf.reset(mol)` kept the GPU plan of the previous geometry, so `as_scanner()` (geometry optimisation, MD) silently used the old grid and AOs: 26 mHa error for H2O with O moved by 0.1 A. `reset()` now drops the plan and `get_veff` rebuilds it with the same profile, keeping the user's `conv_tol`. Earlier results from scanners with a GPU profile should be recomputed.
+
+Next target: the J force, now most of the force time. It needs derivative three-centre integrals on the GPU, which this repo does not have yet.

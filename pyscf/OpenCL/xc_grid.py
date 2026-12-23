@@ -1270,6 +1270,7 @@ class XCGridPlan:
         '''
         from . import init_device
         from .grid_screen import compute_atom_rcut, build_gtile_atom_lists
+        from .box_gemm import split_coords4
         init_device(quiet=getattr(self, '_otf_ready', False))
         self.ctx = get_ctx()
         self.queue = get_queue()
@@ -1296,16 +1297,14 @@ class XCGridPlan:
             ncart = int(c2s.shape[0])
             atom_ao0 = np.zeros(natoms, dtype=np.int32)
             atom_nao = np.zeros(natoms, dtype=np.int32)
-            atom_coords4 = np.zeros((natoms, 4), dtype=np.float32)
-            atom_coords4[:, :3] = self.mol.atom_coords()
-            buf_atom_coords_box = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, atom_coords4.nbytes, atom_coords4)
         else:
             ao_eval = self._get_ao_hermite(r0_ang=r0_ang, du=du, rmax_ang=rmax_ang, spline_order=spline_order, rmax_mode=rmax_mode)
             ncart = ao_eval.plan.ncart
             natoms = ao_eval.natoms
             c2s = ao_eval.c2s
             atom_ao0, atom_nao = _atom_ao_layout(ao_eval)
-            buf_atom_coords_box = ao_eval.buf_atom_coords
+        atom_coords_box = np.stack(split_coords4(self.mol.atom_coords()), axis=1).reshape(-1, 4)  # hi, lo interleaved
+        buf_atom_coords_box = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=atom_coords_box)
         if ncart > 1024:
             raise NotImplementedError(f'On-the-fly kernels support ncart<=1024; got ncart={ncart}')
         tc = get_active_tile_config()
@@ -1346,8 +1345,7 @@ class XCGridPlan:
             vmat_global_otf = (n_iTiles, n_jTiles * WGS_VMAT)
             vmat_local_otf = (1, WGS_VMAT)
             vmat_knl_otf = 'vmat_lda_tiled' if self.xctype == 'LDA' else 'vmat_gga_tiled'
-        coords4 = np.zeros((ngrids, 4), dtype=np.float32)
-        coords4[:, :3] = self.grids.coords
+        coords4 = np.concatenate(split_coords4(self.grids.coords))  # hi[ngrids], lo[ngrids]; only the box kernels read lo
         buf_coords4 = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, coords4.nbytes, coords4)
         vmat_grid_splits = int(vmat_grid_splits)
         if vmat_grid_splits < 1:
@@ -1635,7 +1633,7 @@ class XCGridPlan:
             'is_c2s_eye': bool(need_box_gemm and is_c2s_eye),
             'use_sparse_c2s': bool(need_box_gemm and not is_c2s_eye),
             'zero_partial_vmat': bool(vmat_mode in _BOX_MODES and vmat_grid_splits > 1),
-            'box_prg': box_prg, 'phi_cache_bytes': phi_bytes,
+            'box_prg': box_prg, 'phi_cache_bytes': phi_bytes, **({'buf_atom_coords_box': buf_atom_coords_box, 'box_cart_meta': cart_meta, 'box_ao_list': box_ao_list} if need_box_gemm else {}),
             **box_bufs,
             'setup_radial_gpu': t_rad, 'screen_stats': screen_stats, 'screen_cap': screen_cap,
             'buf_rad_val': buf_rad_val, 'buf_rad_dr': buf_rad_dr,
@@ -1741,16 +1739,10 @@ class XCGridPlan:
             self.last_timing = timing
         return nelec, excsum, vmat
 
-    def nr_rks_hermite_rho_only(self, dm, profile=False):
-        '''GPU ρ projection only (OTF Hermite). Requires setup_onthefly().'''
-        if not getattr(self, '_otf_ready', False):
-            raise RuntimeError('Call setup_onthefly() or setup_xc_grid_gpu() before rho projection')
+    def _upload_dm_cart(self, dm32):
+        '''H2D density matrix and its Cartesian transform into ``otf['buf_dm_cart']``.'''
         ot = self.otf
         ncart = ot['ncart']
-        ngrids = self.ngrids
-        timing = {} if profile else None
-        dm32 = np.ascontiguousarray(dm, dtype=np.float32)
-        t0 = _time.perf_counter()
         cl.enqueue_copy(self.queue, ot['buf_dm_sph'], dm32)
         if ot.get('use_sparse_c2s'):
             nao = self.nao
@@ -1764,6 +1756,61 @@ class XCGridPlan:
                 ot['buf_c2s_scratch'], ot['buf_dm_cart'], np.int32(ncart), np.int32(ncart), np.int32(nao))
         elif not ot.get('is_c2s_eye'):
             _gpu_dm_to_cart(ot['ao_eval'].buf_c2s, ot['buf_dm_sph'], ot['buf_c2s_scratch'], ot['buf_dm_cart'], self.nao, ncart)
+
+    def nr_rks_xc_force(self, dm, profile=False):
+        '''XC contribution to dE/dR (natm, 3) in FP64, without grid response. Needs a box_gemm* rho_mode.
+
+        Same quantity as contracting ``grad.rks.get_vxc`` with ``dm``, but only (natm, 3) numbers are formed.
+        '''
+        if not self.has_xc_force:
+            raise RuntimeError('nr_rks_xc_force needs setup_onthefly(rho_mode=box_gemm*)')
+        ot = self.otf
+        ngrids = self.ngrids
+        timing = {} if profile else None
+        t0 = _time.perf_counter()
+        self._upload_dm_cart(np.ascontiguousarray(dm, dtype=np.float32))
+        _timing_record(timing, 'gpu_dm_cart', t0)
+        profile_kernel(self.queue, ot['k_rho'], ot['rho_global'], ot['rho_local'], timing, 'gpu_rho', 'gpu_rho_cl')
+        self._xc_after_rho({**ot, 'rho_host': ot['rho32_full'], 'wv_host': ot['wv_full'], 'weight64': ot['weight']}, ngrids, self.xctype, timing=timing)
+        if 'k_force' not in ot:
+            from .box_gemm import build_species_gto
+            mf = cl.mem_flags
+            gto_info = build_species_gto(self.mol)
+            meta = gto_info['cart_meta']  # Hermite mode numbers radial species differently, AO order must agree
+            assert np.array_equal(meta[:, [0, 2]], ot['box_cart_meta'][:, [0, 2]]), 'Cartesian AO order mismatch'
+            bufs = [cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=gto_info[k]) for k in ('sp_gto_range', 'sp_gto_prim', 'cart_meta')]
+            ot['ao_force32'] = np.empty((max(ot['box_ao_list'].size, 1), 4), dtype=np.float32)
+            ot['buf_ao_force'] = cl.Buffer(self.ctx, mf.WRITE_ONLY, ot['ao_force32'].nbytes)
+            ot['box_ao_atom'] = meta[ot['box_ao_list'], 0]
+            ot['force_bufs'] = bufs  # clSetKernelArg does not retain buffers
+            ot['k_force'] = cl.Kernel(ot['box_prg'], 'force_gga_box_gemm_gto')
+            ot['k_force'].set_args(ot['buf_coords4'], ot['buf_atom_coords_box'], *bufs, ot['buf_dm_cart'], ot['buf_wv'], ot['buf_box_ao_off'], ot['buf_box_ao_list'], ot['buf_ao_force'], np.int32(ot['ncart']), np.int32(ngrids))
+        profile_kernel(self.queue, ot['k_force'], ot['rho_global'], ot['rho_local'], timing, 'gpu_force', 'gpu_force_cl')
+        t0 = _time.perf_counter()
+        cl.enqueue_copy(self.queue, ot['ao_force32'], ot['buf_ao_force']).wait()
+        n = ot['box_ao_atom'].size
+        de = np.stack([np.bincount(ot['box_ao_atom'], weights=ot['ao_force32'][:n, x], minlength=self.mol.natm) for x in range(3)], axis=1) * -2.0
+        _timing_record(timing, 'host_force_sum', t0)
+        if timing is not None:
+            _finalize_gpu_timing(timing)
+            self.last_timing = timing
+        return de
+
+    @property
+    def has_xc_force(self):
+        return getattr(self, '_otf_ready', False) and str(self.otf['rho_mode']).startswith('box_gemm')
+
+    def nr_rks_hermite_rho_only(self, dm, profile=False):
+        '''GPU ρ projection only (OTF Hermite). Requires setup_onthefly().'''
+        if not getattr(self, '_otf_ready', False):
+            raise RuntimeError('Call setup_onthefly() or setup_xc_grid_gpu() before rho projection')
+        ot = self.otf
+        ncart = ot['ncart']
+        ngrids = self.ngrids
+        timing = {} if profile else None
+        dm32 = np.ascontiguousarray(dm, dtype=np.float32)
+        t0 = _time.perf_counter()
+        self._upload_dm_cart(dm32)
         _timing_record(timing, 'gpu_dm_cart', t0)
         t0 = _time.perf_counter()
         cl.enqueue_nd_range_kernel(self.queue, ot['k_rho'], ot['rho_global'], ot['rho_local'])

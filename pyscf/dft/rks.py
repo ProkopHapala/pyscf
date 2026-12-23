@@ -82,6 +82,9 @@ def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
     '''
     if mol is None: mol = ks.mol
     if dm is None: dm = ks.make_rdm1()
+    if getattr(ks, 'backend', 1) & 2 and ks.__dict__.get('_xc_gpu_plan') is None and '_gpu_profile_args' in ks.__dict__:
+        from pyscf.OpenCL.gpu_profiles import apply_gpu_profile
+        apply_gpu_profile(ks, **ks._gpu_profile_args, keep_scf_kw=True)  # new geometry after reset(), e.g. scanners
     if ks.grids.coords is None:
         ks.initialize_grids(mol, dm)
 
@@ -553,6 +556,8 @@ class KohnShamDFT:
         hf.SCF.reset(self, mol)
         self.grids.reset(mol)
         self.nlcgrids.reset(mol)
+        if '_xc_gpu_plan' in self.__dict__:
+            self._xc_gpu_plan = None  # belongs to the old geometry; get_veff rebuilds it if a GPU profile was applied
         return self
 
     def check_sanity(self):

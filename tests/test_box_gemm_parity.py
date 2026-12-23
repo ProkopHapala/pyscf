@@ -163,7 +163,7 @@ def test_profile_uses_j_only_except_for_hybrids():
         ref = dft.RKS(mol, xc=xc).density_fit()
         ref.grids.level = 1
         assert mf.kernel() == pytest.approx(ref.kernel(), abs=1e-5)
-        assert abs(mf.nuc_grad_method().kernel() - ref.nuc_grad_method().kernel()).max() < 1e-4
+        assert abs(mf.nuc_grad_method().kernel() - ref.nuc_grad_method().kernel()).max() < 2e-5
 
 
 @pytest.mark.parametrize('xc', ('PBE', 'LDA,VWN'))
@@ -193,3 +193,65 @@ def test_no_pip_pyscf_libraries_loaded():
     libs = {l.split()[-1] for l in open('/proc/self/maps') if '.so' in l and '/pyscf/' in l}
     assert any(l.endswith('libcgto.so') for l in libs)
     assert not [l for l in libs if not l.startswith(root)]
+
+
+def atom_sum(mol, v, dm):
+    return np.array([2 * np.einsum('xij,ij->x', v[:, p0:p1], dm[p0:p1]) for p0, p1 in mol.aoslice_by_atom()[:, 2:]])
+
+
+@pytest.mark.parametrize('profile', BOX)
+@pytest.mark.parametrize('case', CASES)
+def test_xc_force(case, profile):
+    from pyscf.grad import rks as rks_grad
+    mol, grids, dm, _ = system(case)
+    ref = atom_sum(mol, rks_grad.get_vxc(dft.numint.NumInt(), mol, grids, 'PBE', dm)[1], dm)
+    plan = setup_plan(profile, mol, grids)
+    for _ in range(2):
+        f = plan.nr_rks_xc_force(dm)
+        print(f'max|f|={abs(ref).max():.2f} err={abs(f - ref).max():.1e}')
+        assert abs(f - ref).max() < 2e-5
+
+
+def test_xc_force_far_from_origin():
+    # single FP32 coordinates lose digits at large |x|; the kernels use hi + lo
+    from pyscf.grad import rks as rks_grad
+    atom = [('O', (30, 20, -25)), ('H', (30, 20.757, -24.413)), ('H', (30, 19.243, -24.413))]
+    mol = gto.M(atom=atom, basis='ccpvdz', verbose=0)
+    grids = dft.gen_grid.Grids(mol)
+    grids.level = 1
+    grids.build(with_non0tab=True)
+    dm = np.asarray(dft.RKS(mol).get_init_guess(key='minao'))
+    ref = atom_sum(mol, rks_grad.get_vxc(dft.numint.NumInt(), mol, grids, 'PBE', dm)[1], dm)
+    assert abs(setup_plan('production_box_gemm_gto', mol, grids).nr_rks_xc_force(dm) - ref).max() < 5e-6
+
+
+@pytest.mark.parametrize('response', (True, False))
+@pytest.mark.parametrize('case', CASES)
+def test_j_force(case, response):
+    from pyscf.df.grad.rhf import get_j_force
+    mol, _, dm, _ = system(case)
+    mf = dft.RKS(mol, xc='PBE').density_fit()
+    g = mf.nuc_grad_method()
+    g.auxbasis_response = response
+    v = g.get_j(mol, dm)
+    ref = atom_sum(mol, v, dm) + (v.aux.sum((0, 1)) if response else 0)
+    assert abs(get_j_force(g, mol, dm) - ref).max() < 1e-9  # integrals recomputed
+    mf.with_df.build_j_only()
+    assert abs(get_j_force(g, mol, dm) - ref).max() < 1e-9  # integrals reused from the SCF
+
+
+def test_grad_scanner_new_geometry():
+    # mf.reset(mol) used to keep the GPU plan of the old geometry
+    mf = dft.RKS(system('h2o_dz')[0], xc='PBE').density_fit()
+    mf.grids.level = 1
+    apply_gpu_profile(mf, 'production_box_gemm_gto')
+    mf.conv_tol = 1e-7
+    scan = mf.nuc_grad_method().as_scanner()
+    for dz in (0, .1, .2):
+        mol = gto.M(atom=f'O 0 0 {dz}; H 0 0.757 0.587; H 0 -0.757 0.587', basis='ccpvdz', verbose=0)
+        e, f = scan(mol)
+        ref = dft.RKS(mol, xc='PBE').density_fit()
+        ref.grids.level = 1
+        assert e == pytest.approx(ref.kernel(), abs=1e-5)
+        assert abs(f - ref.nuc_grad_method().kernel()).max() < 2e-5
+    assert scan.base.conv_tol == 1e-7

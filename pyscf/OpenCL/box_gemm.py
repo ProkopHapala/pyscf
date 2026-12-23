@@ -117,7 +117,7 @@ def build_species_gto(mol, eps=1e-7, margin_bohr=0.5):
     """Build species-deduplicated contracted GTO primitive table directly from mol.
 
     Zero Hermite table dependency (~1 ms setup, ~0.5 KB device buffer).
-    Each primitive is packed as float4(-alpha * LOG2E, c_k, -2 * alpha * c_k, 0).
+    Each primitive is packed as float4(-alpha * LOG2E, c_k, -2 * alpha * c_k, 4 * alpha^2 * c_k).
 
     Returns dict with:
       sp_gto_range  (n_sp, 2) int32 = (p0, p1)
@@ -168,7 +168,7 @@ def build_species_gto(mol, eps=1e-7, margin_bohr=0.5):
                         np.float32(-a * LOG2E),
                         np.float32(ck),
                         np.float32(-2.0 * a * ck),
-                        np.float32(0.0),
+                        np.float32(4.0 * a * a * ck),
                     ))
                 p1 = len(prim_rows)
                 sp_ranges.append((p0, p1))
@@ -292,6 +292,15 @@ def build_vmat_superbox_plan(ao_active_64, ngrids, nsplit, tile_ao=64, sort_by_a
     else:
         tasks_arr = np.ascontiguousarray(tasks, dtype=np.int32)
     return sbox_ao_off, sbox_ao_list, gtile_blk_mask, tasks_arr, g_per_split, actual_nsplit
+
+
+def split_coords4(xyz):
+    '''FP64 (n,3) -> two FP32 (n,4) arrays with hi + lo = xyz to ~FP64 accuracy.'''
+    xyz = np.asarray(xyz, dtype=np.float64)
+    hi, lo = np.zeros((2, xyz.shape[0], 4), dtype=np.float32)
+    hi[:, :3] = xyz
+    lo[:, :3] = xyz - hi[:, :3].astype(np.float64)
+    return hi, lo
 
 
 def build_c2s_csr(c2s, tol=1e-12):

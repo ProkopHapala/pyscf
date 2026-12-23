@@ -7,6 +7,8 @@
 // - Per-shell screening -> compact active Cartesian AO lists (zero MAX_AO_ATOM padding)
 // - Activity-sorted super-boxes + 64-pt micro-tile bitmask skip inside vmat_gga_box_gemm*
 // - 4x4 register-tiled 64x64x16 GEMM (256 threads = 16x16 WG, 2.0 FMAs/LDS, 0 bank conflicts, 0 spills)
+// - Coordinates are split hi + lo (coords[g], coords[ngrids+g]; atom_coords[2*a], [2*a+1]): a single FP32 at |x| ~ 10 bohr is
+//   off by ~5e-7, which alone gave 6e-5 Ha/bohr force error on PTCDA. (c_hi - a_hi) is exact near a nucleus.
 // - Zero atomics (disjoint split super-boxes -> partial_vmat + reduce_split_vmat)
 // - Sparse CSR c2s transform (1-3 nonzeros/row for l<=3 -> replaces 4 dense O(N^3) GEMMs)
 
@@ -204,7 +206,7 @@ inline float eval_aow_species(
 // ============================================================
 // Direct contracted GTO radial evaluators (zero sqrt/log1p/1/r)
 // sp_gto_range[sp] = (p0, p1)
-// sp_gto_prim[k]   = (-alpha * LOG2E, c_k, -2 * alpha * c_k, 0)
+// sp_gto_prim[k]   = (-alpha * LOG2E, c_k, -2 * alpha * c_k, 4 * alpha^2 * c_k)
 // ============================================================
 
 inline float eval_ao_val_gto(
@@ -304,9 +306,10 @@ __kernel void fill_box_phi(
 {
     int p = get_local_id(0), t = get_group_id(0), g = t * 64 + p;
     float4 cg = (g < ngrids) ? coords[g] : (float4)(0.0f);
+    float4 cl = (g < ngrids) ? coords[ngrids + g] : (float4)(0.0f);
     for (int k = box_ao_off[t]; k < box_ao_off[t + 1]; k++) {
         int4 m = cart_meta[box_ao_list[k]];
-        phi[k * 64 + p] = (g < ngrids) ? eval_ao_val_species(cg - atom_coords[m.x], m.y, m.z, sp_rad_node, inv_r0, inv_du, nrad) : 0.0f;
+        phi[k * 64 + p] = (g < ngrids) ? eval_ao_val_species((cg - atom_coords[2 * m.x]) + (cl - atom_coords[2 * m.x + 1]), m.y, m.z, sp_rad_node, inv_r0, inv_du, nrad) : 0.0f;
     }
 }
 
@@ -317,9 +320,10 @@ __kernel void fill_box_phi_gto(
 {
     int p = get_local_id(0), t = get_group_id(0), g = t * 64 + p;
     float4 cg = (g < ngrids) ? coords[g] : (float4)(0.0f);
+    float4 cl = (g < ngrids) ? coords[ngrids + g] : (float4)(0.0f);
     for (int k = box_ao_off[t]; k < box_ao_off[t + 1]; k++) {
         int4 m = cart_meta[box_ao_list[k]];
-        phi[k * 64 + p] = (g < ngrids) ? eval_ao_val_gto(cg - atom_coords[m.x], m.y, m.z, sp_gto_range, sp_gto_prim) : 0.0f;
+        phi[k * 64 + p] = (g < ngrids) ? eval_ao_val_gto((cg - atom_coords[2 * m.x]) + (cl - atom_coords[2 * m.x + 1]), m.y, m.z, sp_gto_range, sp_gto_prim) : 0.0f;
     }
 }
 
@@ -347,6 +351,7 @@ __kernel void rho_gga_box_gemm(
     const int g0 = gTile * 64;
 
     __local float4 l_cg[64];
+    __local float4 l_cl[64];
     __local float4 l_rho[64];
     __local union {
         float  D_sub[64][17];
@@ -358,6 +363,7 @@ __kernel void rho_gga_box_gemm(
     if (lid < 64) {
         int g = g0 + lid;
         l_cg[lid] = (g < ngrids) ? coords[g] : (float4)(0.0f);
+        l_cl[lid] = (g < ngrids) ? coords[ngrids + g] : (float4)(0.0f);
         l_rho[lid] = (float4)(0.0f);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -392,12 +398,12 @@ __kernel void rho_gga_box_gemm(
             if (jy < n_act) {
                 int mu_jy = box_ao_list[ao0 + jy];
                 int4 meta = cart_meta[mu_jy];
-                float4 ac = atom_coords[meta.x];
+                float4 ac = atom_coords[2 * meta.x], al = atom_coords[2 * meta.x + 1];
                 int sp = meta.y, ang = meta.z;
                 for (int c = 0; c < 4; c++) {
                     int col = lx + c * 16;
                     P_sub[ly][col] = (g0 + col < ngrids)
-                        ? BOX_PHI(eval_ao_val_species(l_cg[col] - ac, sp, ang, sp_rad_node, inv_r0, inv_du, nrad))
+                        ? BOX_PHI(eval_ao_val_species((l_cg[col] - ac) + (l_cl[col] - al), sp, ang, sp_rad_node, inv_r0, inv_du, nrad))
                         : 0.0f;
                 }
             } else {
@@ -424,35 +430,35 @@ __kernel void rho_gga_box_gemm(
         float4 acc2 = (float4)(0.0f), acc3 = (float4)(0.0f);
         int mu0 = l_i_mu[ly     ];
         if (mu0 >= 0) {
-            int4 m = cart_meta[mu0]; float4 ac = atom_coords[m.x];
-            if (g0 + lx      < ngrids) acc0 = fma(eval_ao_deriv_species(l_cg[lx     ] - ac, m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F00), acc0);
-            if (g0 + lx + 16 < ngrids) acc1 = fma(eval_ao_deriv_species(l_cg[lx + 16] - ac, m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F01), acc1);
-            if (g0 + lx + 32 < ngrids) acc2 = fma(eval_ao_deriv_species(l_cg[lx + 32] - ac, m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F02), acc2);
-            if (g0 + lx + 48 < ngrids) acc3 = fma(eval_ao_deriv_species(l_cg[lx + 48] - ac, m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F03), acc3);
+            int4 m = cart_meta[mu0]; float4 ac = atom_coords[2 * m.x], al = atom_coords[2 * m.x + 1];
+            if (g0 + lx      < ngrids) acc0 = fma(eval_ao_deriv_species((l_cg[lx     ] - ac) + (l_cl[lx     ] - al), m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F00), acc0);
+            if (g0 + lx + 16 < ngrids) acc1 = fma(eval_ao_deriv_species((l_cg[lx + 16] - ac) + (l_cl[lx + 16] - al), m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F01), acc1);
+            if (g0 + lx + 32 < ngrids) acc2 = fma(eval_ao_deriv_species((l_cg[lx + 32] - ac) + (l_cl[lx + 32] - al), m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F02), acc2);
+            if (g0 + lx + 48 < ngrids) acc3 = fma(eval_ao_deriv_species((l_cg[lx + 48] - ac) + (l_cl[lx + 48] - al), m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F03), acc3);
         }
         int mu1 = l_i_mu[ly + 16];
         if (mu1 >= 0) {
-            int4 m = cart_meta[mu1]; float4 ac = atom_coords[m.x];
-            if (g0 + lx      < ngrids) acc0 = fma(eval_ao_deriv_species(l_cg[lx     ] - ac, m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F10), acc0);
-            if (g0 + lx + 16 < ngrids) acc1 = fma(eval_ao_deriv_species(l_cg[lx + 16] - ac, m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F11), acc1);
-            if (g0 + lx + 32 < ngrids) acc2 = fma(eval_ao_deriv_species(l_cg[lx + 32] - ac, m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F12), acc2);
-            if (g0 + lx + 48 < ngrids) acc3 = fma(eval_ao_deriv_species(l_cg[lx + 48] - ac, m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F13), acc3);
+            int4 m = cart_meta[mu1]; float4 ac = atom_coords[2 * m.x], al = atom_coords[2 * m.x + 1];
+            if (g0 + lx      < ngrids) acc0 = fma(eval_ao_deriv_species((l_cg[lx     ] - ac) + (l_cl[lx     ] - al), m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F10), acc0);
+            if (g0 + lx + 16 < ngrids) acc1 = fma(eval_ao_deriv_species((l_cg[lx + 16] - ac) + (l_cl[lx + 16] - al), m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F11), acc1);
+            if (g0 + lx + 32 < ngrids) acc2 = fma(eval_ao_deriv_species((l_cg[lx + 32] - ac) + (l_cl[lx + 32] - al), m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F12), acc2);
+            if (g0 + lx + 48 < ngrids) acc3 = fma(eval_ao_deriv_species((l_cg[lx + 48] - ac) + (l_cl[lx + 48] - al), m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F13), acc3);
         }
         int mu2 = l_i_mu[ly + 32];
         if (mu2 >= 0) {
-            int4 m = cart_meta[mu2]; float4 ac = atom_coords[m.x];
-            if (g0 + lx      < ngrids) acc0 = fma(eval_ao_deriv_species(l_cg[lx     ] - ac, m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F20), acc0);
-            if (g0 + lx + 16 < ngrids) acc1 = fma(eval_ao_deriv_species(l_cg[lx + 16] - ac, m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F21), acc1);
-            if (g0 + lx + 32 < ngrids) acc2 = fma(eval_ao_deriv_species(l_cg[lx + 32] - ac, m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F22), acc2);
-            if (g0 + lx + 48 < ngrids) acc3 = fma(eval_ao_deriv_species(l_cg[lx + 48] - ac, m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F23), acc3);
+            int4 m = cart_meta[mu2]; float4 ac = atom_coords[2 * m.x], al = atom_coords[2 * m.x + 1];
+            if (g0 + lx      < ngrids) acc0 = fma(eval_ao_deriv_species((l_cg[lx     ] - ac) + (l_cl[lx     ] - al), m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F20), acc0);
+            if (g0 + lx + 16 < ngrids) acc1 = fma(eval_ao_deriv_species((l_cg[lx + 16] - ac) + (l_cl[lx + 16] - al), m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F21), acc1);
+            if (g0 + lx + 32 < ngrids) acc2 = fma(eval_ao_deriv_species((l_cg[lx + 32] - ac) + (l_cl[lx + 32] - al), m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F22), acc2);
+            if (g0 + lx + 48 < ngrids) acc3 = fma(eval_ao_deriv_species((l_cg[lx + 48] - ac) + (l_cl[lx + 48] - al), m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F23), acc3);
         }
         int mu3 = l_i_mu[ly + 48];
         if (mu3 >= 0) {
-            int4 m = cart_meta[mu3]; float4 ac = atom_coords[m.x];
-            if (g0 + lx      < ngrids) acc0 = fma(eval_ao_deriv_species(l_cg[lx     ] - ac, m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F30), acc0);
-            if (g0 + lx + 16 < ngrids) acc1 = fma(eval_ao_deriv_species(l_cg[lx + 16] - ac, m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F31), acc1);
-            if (g0 + lx + 32 < ngrids) acc2 = fma(eval_ao_deriv_species(l_cg[lx + 32] - ac, m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F32), acc2);
-            if (g0 + lx + 48 < ngrids) acc3 = fma(eval_ao_deriv_species(l_cg[lx + 48] - ac, m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F33), acc3);
+            int4 m = cart_meta[mu3]; float4 ac = atom_coords[2 * m.x], al = atom_coords[2 * m.x + 1];
+            if (g0 + lx      < ngrids) acc0 = fma(eval_ao_deriv_species((l_cg[lx     ] - ac) + (l_cl[lx     ] - al), m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F30), acc0);
+            if (g0 + lx + 16 < ngrids) acc1 = fma(eval_ao_deriv_species((l_cg[lx + 16] - ac) + (l_cl[lx + 16] - al), m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F31), acc1);
+            if (g0 + lx + 32 < ngrids) acc2 = fma(eval_ao_deriv_species((l_cg[lx + 32] - ac) + (l_cl[lx + 32] - al), m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F32), acc2);
+            if (g0 + lx + 48 < ngrids) acc3 = fma(eval_ao_deriv_species((l_cg[lx + 48] - ac) + (l_cl[lx + 48] - al), m.y, m.z, sp_rad_node, r0, inv_r0, inv_du, nrad), (float4)(F33), acc3);
         }
         sm.red[ly][lx] = acc0; barrier(CLK_LOCAL_MEM_FENCE);
         if (ly == 0) {
@@ -515,6 +521,7 @@ __kernel void rho_gga_box_gemm_gto(
     const int g0 = gTile * 64;
 
     __local float4 l_cg[64];
+    __local float4 l_cl[64];
     __local float4 l_rho[64];
     __local union {
         float  D_sub[64][17];
@@ -526,6 +533,7 @@ __kernel void rho_gga_box_gemm_gto(
     if (lid < 64) {
         int g = g0 + lid;
         l_cg[lid] = (g < ngrids) ? coords[g] : (float4)(0.0f);
+        l_cl[lid] = (g < ngrids) ? coords[ngrids + g] : (float4)(0.0f);
         l_rho[lid] = (float4)(0.0f);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -560,12 +568,12 @@ __kernel void rho_gga_box_gemm_gto(
             if (jy < n_act) {
                 int mu_jy = box_ao_list[ao0 + jy];
                 int4 meta = cart_meta[mu_jy];
-                float4 ac = atom_coords[meta.x];
+                float4 ac = atom_coords[2 * meta.x], al = atom_coords[2 * meta.x + 1];
                 int sp = meta.y, ang = meta.z;
                 for (int c = 0; c < 4; c++) {
                     int col = lx + c * 16;
                     P_sub[ly][col] = (g0 + col < ngrids)
-                        ? BOX_PHI(eval_ao_val_gto(l_cg[col] - ac, sp, ang, sp_gto_range, sp_gto_prim))
+                        ? BOX_PHI(eval_ao_val_gto((l_cg[col] - ac) + (l_cl[col] - al), sp, ang, sp_gto_range, sp_gto_prim))
                         : 0.0f;
                 }
             } else {
@@ -592,35 +600,35 @@ __kernel void rho_gga_box_gemm_gto(
         float4 acc2 = (float4)(0.0f), acc3 = (float4)(0.0f);
         int mu0 = l_i_mu[ly     ];
         if (mu0 >= 0) {
-            int4 m = cart_meta[mu0]; float4 ac = atom_coords[m.x];
-            if (g0 + lx      < ngrids) acc0 = fma(eval_ao_deriv_gto(l_cg[lx     ] - ac, m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F00), acc0);
-            if (g0 + lx + 16 < ngrids) acc1 = fma(eval_ao_deriv_gto(l_cg[lx + 16] - ac, m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F01), acc1);
-            if (g0 + lx + 32 < ngrids) acc2 = fma(eval_ao_deriv_gto(l_cg[lx + 32] - ac, m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F02), acc2);
-            if (g0 + lx + 48 < ngrids) acc3 = fma(eval_ao_deriv_gto(l_cg[lx + 48] - ac, m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F03), acc3);
+            int4 m = cart_meta[mu0]; float4 ac = atom_coords[2 * m.x], al = atom_coords[2 * m.x + 1];
+            if (g0 + lx      < ngrids) acc0 = fma(eval_ao_deriv_gto((l_cg[lx     ] - ac) + (l_cl[lx     ] - al), m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F00), acc0);
+            if (g0 + lx + 16 < ngrids) acc1 = fma(eval_ao_deriv_gto((l_cg[lx + 16] - ac) + (l_cl[lx + 16] - al), m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F01), acc1);
+            if (g0 + lx + 32 < ngrids) acc2 = fma(eval_ao_deriv_gto((l_cg[lx + 32] - ac) + (l_cl[lx + 32] - al), m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F02), acc2);
+            if (g0 + lx + 48 < ngrids) acc3 = fma(eval_ao_deriv_gto((l_cg[lx + 48] - ac) + (l_cl[lx + 48] - al), m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F03), acc3);
         }
         int mu1 = l_i_mu[ly + 16];
         if (mu1 >= 0) {
-            int4 m = cart_meta[mu1]; float4 ac = atom_coords[m.x];
-            if (g0 + lx      < ngrids) acc0 = fma(eval_ao_deriv_gto(l_cg[lx     ] - ac, m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F10), acc0);
-            if (g0 + lx + 16 < ngrids) acc1 = fma(eval_ao_deriv_gto(l_cg[lx + 16] - ac, m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F11), acc1);
-            if (g0 + lx + 32 < ngrids) acc2 = fma(eval_ao_deriv_gto(l_cg[lx + 32] - ac, m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F12), acc2);
-            if (g0 + lx + 48 < ngrids) acc3 = fma(eval_ao_deriv_gto(l_cg[lx + 48] - ac, m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F13), acc3);
+            int4 m = cart_meta[mu1]; float4 ac = atom_coords[2 * m.x], al = atom_coords[2 * m.x + 1];
+            if (g0 + lx      < ngrids) acc0 = fma(eval_ao_deriv_gto((l_cg[lx     ] - ac) + (l_cl[lx     ] - al), m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F10), acc0);
+            if (g0 + lx + 16 < ngrids) acc1 = fma(eval_ao_deriv_gto((l_cg[lx + 16] - ac) + (l_cl[lx + 16] - al), m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F11), acc1);
+            if (g0 + lx + 32 < ngrids) acc2 = fma(eval_ao_deriv_gto((l_cg[lx + 32] - ac) + (l_cl[lx + 32] - al), m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F12), acc2);
+            if (g0 + lx + 48 < ngrids) acc3 = fma(eval_ao_deriv_gto((l_cg[lx + 48] - ac) + (l_cl[lx + 48] - al), m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F13), acc3);
         }
         int mu2 = l_i_mu[ly + 32];
         if (mu2 >= 0) {
-            int4 m = cart_meta[mu2]; float4 ac = atom_coords[m.x];
-            if (g0 + lx      < ngrids) acc0 = fma(eval_ao_deriv_gto(l_cg[lx     ] - ac, m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F20), acc0);
-            if (g0 + lx + 16 < ngrids) acc1 = fma(eval_ao_deriv_gto(l_cg[lx + 16] - ac, m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F21), acc1);
-            if (g0 + lx + 32 < ngrids) acc2 = fma(eval_ao_deriv_gto(l_cg[lx + 32] - ac, m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F22), acc2);
-            if (g0 + lx + 48 < ngrids) acc3 = fma(eval_ao_deriv_gto(l_cg[lx + 48] - ac, m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F23), acc3);
+            int4 m = cart_meta[mu2]; float4 ac = atom_coords[2 * m.x], al = atom_coords[2 * m.x + 1];
+            if (g0 + lx      < ngrids) acc0 = fma(eval_ao_deriv_gto((l_cg[lx     ] - ac) + (l_cl[lx     ] - al), m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F20), acc0);
+            if (g0 + lx + 16 < ngrids) acc1 = fma(eval_ao_deriv_gto((l_cg[lx + 16] - ac) + (l_cl[lx + 16] - al), m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F21), acc1);
+            if (g0 + lx + 32 < ngrids) acc2 = fma(eval_ao_deriv_gto((l_cg[lx + 32] - ac) + (l_cl[lx + 32] - al), m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F22), acc2);
+            if (g0 + lx + 48 < ngrids) acc3 = fma(eval_ao_deriv_gto((l_cg[lx + 48] - ac) + (l_cl[lx + 48] - al), m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F23), acc3);
         }
         int mu3 = l_i_mu[ly + 48];
         if (mu3 >= 0) {
-            int4 m = cart_meta[mu3]; float4 ac = atom_coords[m.x];
-            if (g0 + lx      < ngrids) acc0 = fma(eval_ao_deriv_gto(l_cg[lx     ] - ac, m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F30), acc0);
-            if (g0 + lx + 16 < ngrids) acc1 = fma(eval_ao_deriv_gto(l_cg[lx + 16] - ac, m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F31), acc1);
-            if (g0 + lx + 32 < ngrids) acc2 = fma(eval_ao_deriv_gto(l_cg[lx + 32] - ac, m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F32), acc2);
-            if (g0 + lx + 48 < ngrids) acc3 = fma(eval_ao_deriv_gto(l_cg[lx + 48] - ac, m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F33), acc3);
+            int4 m = cart_meta[mu3]; float4 ac = atom_coords[2 * m.x], al = atom_coords[2 * m.x + 1];
+            if (g0 + lx      < ngrids) acc0 = fma(eval_ao_deriv_gto((l_cg[lx     ] - ac) + (l_cl[lx     ] - al), m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F30), acc0);
+            if (g0 + lx + 16 < ngrids) acc1 = fma(eval_ao_deriv_gto((l_cg[lx + 16] - ac) + (l_cl[lx + 16] - al), m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F31), acc1);
+            if (g0 + lx + 32 < ngrids) acc2 = fma(eval_ao_deriv_gto((l_cg[lx + 32] - ac) + (l_cl[lx + 32] - al), m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F32), acc2);
+            if (g0 + lx + 48 < ngrids) acc3 = fma(eval_ao_deriv_gto((l_cg[lx + 48] - ac) + (l_cl[lx + 48] - al), m.y, m.z, sp_gto_range, sp_gto_prim), (float4)(F33), acc3);
         }
         sm.red[ly][lx] = acc0; barrier(CLK_LOCAL_MEM_FENCE);
         if (ly == 0) {
@@ -726,6 +734,7 @@ __kernel void vmat_gga_box_gemm(
             int g = g0 + ip;
             int valid = (g < gt_end);
             float4 cg = valid ? coords[g] : (float4)(0.0f);
+            float4 cl = valid ? coords[ngrids + g] : (float4)(0.0f);
             float w0 = valid ? wv[g] : 0.0f;
             float wx = valid ? wv[ngrids + g] : 0.0f;
             float wy = valid ? wv[2 * ngrids + g] : 0.0f;
@@ -738,7 +747,7 @@ __kernel void vmat_gga_box_gemm(
                 float2 av = (float2)(0.0f);
                 if (mu >= 0 && valid) {
                     int4 m = cart_meta[mu];
-                    av = eval_aow_val_species(cg - atom_coords[m.x], m.y, m.z, w0, wx, wy, wz, sp_rad_node, r0, inv_r0, inv_du, nrad);
+                    av = eval_aow_val_species((cg - atom_coords[2 * m.x]) + (cl - atom_coords[2 * m.x + 1]), m.y, m.z, w0, wx, wy, wz, sp_rad_node, r0, inv_r0, inv_du, nrad);
                 }
                 if (is_diag)     { AOW_sub[row][lx] = av.x; PHI_sub[row][lx]     = av.y; }
                 else if (side_j) { PHI_sub[row][ip] = av.y; PHI_sub[row][ip + 8] = av.x; }
@@ -861,6 +870,7 @@ __kernel void vmat_gga_box_gemm_gto(
             int g = g0 + ip;
             int valid = (g < gt_end);
             float4 cg = valid ? coords[g] : (float4)(0.0f);
+            float4 cl = valid ? coords[ngrids + g] : (float4)(0.0f);
             float w0 = valid ? wv[g] : 0.0f;
             float wx = valid ? wv[ngrids + g] : 0.0f;
             float wy = valid ? wv[2 * ngrids + g] : 0.0f;
@@ -873,7 +883,7 @@ __kernel void vmat_gga_box_gemm_gto(
                 float2 av = (float2)(0.0f);
                 if (mu >= 0 && valid) {
                     int4 m = cart_meta[mu];
-                    av = eval_aow_val_gto(cg - atom_coords[m.x], m.y, m.z, w0, wx, wy, wz, sp_gto_range, sp_gto_prim);
+                    av = eval_aow_val_gto((cg - atom_coords[2 * m.x]) + (cl - atom_coords[2 * m.x + 1]), m.y, m.z, w0, wx, wy, wz, sp_gto_range, sp_gto_prim);
                 }
                 if (is_diag)     { AOW_sub[row][lx] = av.x; PHI_sub[row][lx]     = av.y; }
                 else if (side_j) { PHI_sub[row][ip] = av.y; PHI_sub[row][ip + 8] = av.x; }
@@ -1046,4 +1056,168 @@ __kernel void becke_partition_f32(
     }
 
     ratio_out[ig] = (sum_p > 0.0f) ? (p_own / sum_p) : 0.0f;
+}
+
+// ============================================================
+// Kernel: force_gga_box_gemm_gto - XC nuclear forces without grid response
+//   F_A = -2 sum_g sum_{i in A} [ Z_i grad(phi_i) + X_i grad(w.grad(phi_i)) ],  X = D phi,  Z = D (2 w0 phi + w.grad(phi))
+// wv = (w0, wx, wy, wz) with w0 already halved (same buffer as vmat).
+// Writes sum_g [...] per active AO of each box: ao_force[k] belongs to box_ao_list[k]; the host sums over atoms in FP64.
+// ============================================================
+__constant int ANG_LXYZ[20][3] = {
+    {0,0,0}, {1,0,0},{0,1,0},{0,0,1}, {2,0,0},{1,1,0},{1,0,1},{0,2,0},{0,1,1},{0,0,2},
+    {3,0,0},{2,1,0},{2,0,1},{1,2,0},{1,1,1},{1,0,2},{0,3,0},{0,2,1},{0,1,2},{0,0,3}};
+
+// x^l and its 1st and 2nd derivative, l = 0..3
+inline float3 pow_deriv2(float x, int l)
+{
+    switch (l) {
+        case 0:  return (float3)(1.0f, 0.0f, 0.0f);
+        case 1:  return (float3)(x, 1.0f, 0.0f);
+        case 2:  return (float3)(x * x, 2.0f * x, 2.0f);
+        default: return (float3)(x * x * x, 3.0f * x * x, 6.0f * x);
+    }
+}
+
+inline float3 eval_force_gto(
+    float4 d4, int sp, int ang, float4 wv, float X, float Z,
+    __global const int2   *sp_gto_range,
+    __global const float4 *sp_gto_prim)
+{
+    float3 d = d4.xyz, w = wv.yzw;
+    float r2 = dot(d, d);
+    int2 pr = sp_gto_range[sp];
+    float R = 0.0f, R1 = 0.0f, R2 = 0.0f;  // R, R'/r, (R'/r)'/r
+    for (int k = pr.x; k < pr.y; k++) {
+        float4 p = sp_gto_prim[k];
+        float arg = p.x * r2;
+        if (arg > -126.0f) {
+            float e = GTO_EXP2(arg);
+            R  = fma(p.y, e, R);
+            R1 = fma(p.z, e, R1);
+            R2 = fma(p.w, e, R2);
+        }
+    }
+    float3 a = pow_deriv2(d.x, ANG_LXYZ[ang][0]), b = pow_deriv2(d.y, ANG_LXYZ[ang][1]), c = pow_deriv2(d.z, ANG_LXYZ[ang][2]);
+    float A = a.x * b.x * c.x;
+    float3 g = (float3)(a.y * b.x * c.x, a.x * b.y * c.x, a.x * b.x * c.y);
+    float hxy = a.y * b.y * c.x, hxz = a.y * b.x * c.y, hyz = a.x * b.y * c.y;
+    float3 h = (float3)(a.z * b.x * c.x * w.x + hxy * w.y + hxz * w.z,
+                        hxy * w.x + a.x * b.z * c.x * w.y + hyz * w.z,
+                        hxz * w.x + hyz * w.y + a.x * b.x * c.z * w.z);
+    float s = dot(w, d), B = dot(w, g);
+    float3 dphi = R1 * A * d + R * g;
+    float3 dW = (R2 * s * A + R1 * B) * d + R1 * A * w + R1 * s * g + R * h;
+    return Z * dphi + X * dW;
+}
+
+__kernel void force_gga_box_gemm_gto(
+    __global const float4 *coords,
+    __global const float4 *atom_coords,
+    __global const int2   *sp_gto_range,
+    __global const float4 *sp_gto_prim,
+    __global const int4   *cart_meta,
+    __global const float  *dm_cart,
+    __global const float  *wv,
+    __global const int    *box_ao_off,
+    __global const int    *box_ao_list,
+    __global float4       *ao_force,
+    int ncart, int ngrids)
+{
+    const int lx = get_local_id(0);
+    const int ly = get_local_id(1);
+    const int lid = ly * 16 + lx;
+    const int gTile = get_group_id(0);
+    const int g0 = gTile * 64;
+
+    __local float4 l_cg[64];
+    __local float4 l_cl[64];
+    __local float4 l_wv[64];
+    __local union {
+        float  D_sub[64][17];
+        float4 red[16][17];
+    } sm;
+    __local float  P_sub[16][65];
+    __local float  W_sub[16][65];
+    __local int    l_i_mu[64];
+
+    if (lid < 64) {
+        int g = g0 + lid;
+        bool in = g < ngrids;
+        l_cg[lid] = in ? coords[g] : (float4)(0.0f);
+        l_cl[lid] = in ? coords[ngrids + g] : (float4)(0.0f);
+        l_wv[lid] = in ? (float4)(wv[g], wv[ngrids + g], wv[2 * ngrids + g], wv[3 * ngrids + g]) : (float4)(0.0f);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int ao0 = box_ao_off[gTile];
+    const int n_act = box_ao_off[gTile + 1] - ao0;
+
+    for (int i0 = 0; i0 < n_act; i0 += 64) {
+        if (lid < 64) {
+            int ii = i0 + lid;
+            l_i_mu[lid] = (ii < n_act) ? box_ao_list[ao0 + ii] : -1;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float4 X0 = 0.0f, X1 = 0.0f, X2 = 0.0f, X3 = 0.0f;  // [AO row ly+16r] . point lx+16c
+        float4 Z0 = 0.0f, Z1 = 0.0f, Z2 = 0.0f, Z3 = 0.0f;
+
+        for (int j0 = 0; j0 < n_act; j0 += 16) {
+            int jx = j0 + lx;
+            int mu_jx = (jx < n_act) ? box_ao_list[ao0 + jx] : -1;
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                int mu_i = l_i_mu[ly + r * 16];
+                sm.D_sub[ly + r * 16][lx] = (mu_i >= 0 && mu_jx >= 0) ? dm_cart[mu_i * ncart + mu_jx] : 0.0f;
+            }
+            int jy = j0 + ly;
+            int mu_jy = (jy < n_act) ? box_ao_list[ao0 + jy] : -1;
+            for (int c = 0; c < 4; c++) {
+                int col = lx + c * 16;
+                float2 wp = (float2)(0.0f);
+                if (mu_jy >= 0 && g0 + col < ngrids) {
+                    int4 m = cart_meta[mu_jy];
+                    float4 w = l_wv[col];
+                    wp = eval_aow_val_gto((l_cg[col] - atom_coords[2 * m.x]) + (l_cl[col] - atom_coords[2 * m.x + 1]), m.y, m.z, 2.0f * w.x, w.y, w.z, w.w, sp_gto_range, sp_gto_prim);
+                }
+                W_sub[ly][col] = wp.x;
+                P_sub[ly][col] = wp.y;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            #pragma unroll
+            for (int k = 0; k < 16; k++) {
+                float4 p = (float4)(P_sub[k][lx], P_sub[k][lx + 16], P_sub[k][lx + 32], P_sub[k][lx + 48]);
+                float4 q = (float4)(W_sub[k][lx], W_sub[k][lx + 16], W_sub[k][lx + 32], W_sub[k][lx + 48]);
+                float d0 = sm.D_sub[ly     ][k], d1 = sm.D_sub[ly + 16][k];
+                float d2 = sm.D_sub[ly + 32][k], d3 = sm.D_sub[ly + 48][k];
+                X0 = fma((float4)(d0), p, X0); X1 = fma((float4)(d1), p, X1); X2 = fma((float4)(d2), p, X2); X3 = fma((float4)(d3), p, X3);
+                Z0 = fma((float4)(d0), q, Z0); Z1 = fma((float4)(d1), q, Z1); Z2 = fma((float4)(d2), q, Z2); Z3 = fma((float4)(d3), q, Z3);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+
+        for (int r = 0; r < 4; r++) {
+            float4 X = r == 0 ? X0 : r == 1 ? X1 : r == 2 ? X2 : X3;
+            float4 Z = r == 0 ? Z0 : r == 1 ? Z1 : r == 2 ? Z2 : Z3;
+            int mu = l_i_mu[ly + r * 16];
+            float3 f = (float3)(0.0f);
+            if (mu >= 0) {
+                int4 m = cart_meta[mu];
+                float4 ac = atom_coords[2 * m.x], al = atom_coords[2 * m.x + 1];
+                f += eval_force_gto((l_cg[lx     ] - ac) + (l_cl[lx     ] - al), m.y, m.z, l_wv[lx     ], X.x, Z.x, sp_gto_range, sp_gto_prim);
+                f += eval_force_gto((l_cg[lx + 16] - ac) + (l_cl[lx + 16] - al), m.y, m.z, l_wv[lx + 16], X.y, Z.y, sp_gto_range, sp_gto_prim);
+                f += eval_force_gto((l_cg[lx + 32] - ac) + (l_cl[lx + 32] - al), m.y, m.z, l_wv[lx + 32], X.z, Z.z, sp_gto_range, sp_gto_prim);
+                f += eval_force_gto((l_cg[lx + 48] - ac) + (l_cl[lx + 48] - al), m.y, m.z, l_wv[lx + 48], X.w, Z.w, sp_gto_range, sp_gto_prim);
+            }
+            sm.red[ly][lx] = (float4)(f, 0.0f);
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lx == 0 && mu >= 0) {
+                float4 s = (float4)(0.0f);
+                for (int k = 0; k < 16; k++) s += sm.red[ly][k];
+                ao_force[ao0 + i0 + ly + r * 16] = s;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
 }

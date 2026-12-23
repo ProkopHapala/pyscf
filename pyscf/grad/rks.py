@@ -108,6 +108,14 @@ def get_veff(ks_grad, mol=None, dm=None):
         """
     return lib.tag_array(vxc, exc1_grid=exc)
 
+def _gpu_xc_plan(ks_grad, grids):
+    '''GPU plan of the SCF if it can do XC forces for this gradient object, else None (CPU path).'''
+    mf = ks_grad.base
+    plan = getattr(mf, '_xc_gpu_plan', None) if getattr(mf, 'backend', 1) & 2 else None
+    if plan is None or not getattr(plan, 'has_xc_force', False) or ks_grad.grid_response or mf.do_nlc():
+        return None
+    return plan if plan.mol is ks_grad.mol and plan.grids is grids else None
+
 def _initialize_grids(ks_grad):
     mf = ks_grad.base
     if ks_grad.grids is not None:
@@ -769,6 +777,8 @@ class Gradients(rhf_grad.Gradients):
         method, the grid response in DFT numerical integration can be put in
         this function.
         '''
+        if getattr(envs['vhf'], 'exc1_atom', None) is not None:  # contracted on the GPU, see get_veff
+            return envs['vhf'].exc1_atom[atom_id].copy()
         if self.grid_response:
             vhf = envs['vhf']
             log = envs['log']

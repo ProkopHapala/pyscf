@@ -23,6 +23,7 @@
 #
 
 
+import numpy
 from pyscf import lib
 from pyscf.lib import logger
 from pyscf.grad import rks as rks_grad
@@ -39,6 +40,21 @@ def get_veff(ks_grad, mol=None, dm=None):
     mf = ks_grad.base
     ni = mf._numint
     grids, nlcgrids = rks_grad._initialize_grids(ks_grad)
+
+    plan = rks_grad._gpu_xc_plan(ks_grad, grids)
+    if plan is not None and numpy.ndim(dm) == 2:
+        # Per-atom forces are formed directly; the returned matrix holds only what is left for the CPU (hybrid J/K).
+        de = plan.nr_rks_xc_force(dm)
+        t0 = logger.timer(ks_grad, 'vxc (GPU)', *t0)
+        aux = numpy.zeros((mol.natm, 3))
+        if ni.libxc.is_hybrid_xc(mf.xc):
+            veff, aux_jk = _get_jk_veff(ks_grad, mol, dm)
+            if ks_grad.auxbasis_response:
+                aux = aux_jk
+        else:
+            de += df_rhf_grad.get_j_force(ks_grad, mol, dm)
+            veff = numpy.zeros((3,) + numpy.shape(dm))
+        return lib.tag_array(veff, exc1_grid=None, exc1_atom=de, aux=aux)
 
     mem_now = lib.current_memory()[0]
     max_memory = max(2000, ks_grad.max_memory*.9-mem_now)
@@ -78,38 +94,8 @@ def get_veff(ks_grad, mol=None, dm=None):
         if ks_grad.auxbasis_response:
             e1_aux = vj.aux.sum ((0,1))
     else:
-        omega, alpha, hyb = ni.rsh_and_hybrid_coeff(mf.xc, spin=mol.spin)
-        if omega == 0: # Don't erase the .aux tags!
-            vj, vk = ks_grad.get_jk(mol, dm)
-            vk[:] *= hyb
-            if ks_grad.auxbasis_response:
-                vk.aux *= hyb
-        elif alpha == 0: # LR=0, only SR exchange
-            vj = ks_grad.get_j(mol, dm)
-            vk = ks_grad.get_k(mol, dm, omega=-omega)
-            vk[:] *= hyb
-            if ks_grad.auxbasis_response:
-                vk.aux *= hyb
-        elif hyb == 0: # SR=0, only LR exchange
-            vj = ks_grad.get_j(mol, dm)
-            vk = ks_grad.get_k(mol, dm, omega=omega)
-            vk[:] *= alpha
-            if ks_grad.auxbasis_response:
-                vk.aux *= alpha
-        else: # SR and LR exchange with different ratios
-            vj, vk = ks_grad.get_jk(mol, dm)
-            vk[:] *= hyb
-            if ks_grad.auxbasis_response:
-                vk.aux *= hyb
-            vklr = ks_grad.get_k(mol, dm, omega=omega)
-            vklr[:] *= (alpha - hyb)
-            if ks_grad.auxbasis_response:
-                vklr.aux *= (alpha - hyb)
-            vk[:] += vklr
-            vk.aux[:] += vklr.aux[:]
-        vxc += vj - vk * .5
-        if ks_grad.auxbasis_response:
-            e1_aux = (vj.aux - vk.aux * .5).sum((0,1))
+        vjk, e1_aux = _get_jk_veff(ks_grad, mol, dm)
+        vxc += vjk
 
     if ks_grad.auxbasis_response:
         logger.debug1(ks_grad, 'sum(auxbasis response) %s', e1_aux.sum(axis=0))
@@ -117,6 +103,43 @@ def get_veff(ks_grad, mol=None, dm=None):
     else:
         vxc = lib.tag_array(vxc, exc1_grid=exc)
     return vxc
+
+
+def _get_jk_veff(ks_grad, mol, dm):
+    '''vj - vk/2 of a (range-separated) hybrid and its auxiliary-basis response'''
+    mf = ks_grad.base
+    ni = mf._numint
+    omega, alpha, hyb = ni.rsh_and_hybrid_coeff(mf.xc, spin=mol.spin)
+    if omega == 0: # Don't erase the .aux tags!
+        vj, vk = ks_grad.get_jk(mol, dm)
+        vk[:] *= hyb
+        if ks_grad.auxbasis_response:
+            vk.aux *= hyb
+    elif alpha == 0: # LR=0, only SR exchange
+        vj = ks_grad.get_j(mol, dm)
+        vk = ks_grad.get_k(mol, dm, omega=-omega)
+        vk[:] *= hyb
+        if ks_grad.auxbasis_response:
+            vk.aux *= hyb
+    elif hyb == 0: # SR=0, only LR exchange
+        vj = ks_grad.get_j(mol, dm)
+        vk = ks_grad.get_k(mol, dm, omega=omega)
+        vk[:] *= alpha
+        if ks_grad.auxbasis_response:
+            vk.aux *= alpha
+    else: # SR and LR exchange with different ratios
+        vj, vk = ks_grad.get_jk(mol, dm)
+        vk[:] *= hyb
+        if ks_grad.auxbasis_response:
+            vk.aux *= hyb
+        vklr = ks_grad.get_k(mol, dm, omega=omega)
+        vklr[:] *= (alpha - hyb)
+        if ks_grad.auxbasis_response:
+            vklr.aux *= (alpha - hyb)
+        vk[:] += vklr
+        vk.aux[:] += vklr.aux[:]
+    e1_aux = (vj.aux - vk.aux * .5).sum((0,1)) if ks_grad.auxbasis_response else None
+    return vj - vk * .5, e1_aux
 
 
 class Gradients(rks_grad.Gradients):

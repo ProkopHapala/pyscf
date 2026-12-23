@@ -255,3 +255,25 @@ def test_grad_scanner_new_geometry():
         assert e == pytest.approx(ref.kernel(), abs=1e-5)
         assert abs(f - ref.nuc_grad_method().kernel()).max() < 2e-5
     assert scan.base.conv_tol == 1e-7
+
+
+@pytest.mark.parametrize('response', (True, False))
+@pytest.mark.parametrize('case', CASES)
+def test_j_force_gpu(case, response):
+    from pyscf.df.grad.rhf import get_j_force
+    mol, _, dm, _ = system(case)
+    g = dft.RKS(mol, xc='PBE').density_fit().nuc_grad_method()
+    g.auxbasis_response = response
+    assert abs(get_j_force(g, mol, dm, engine='gpu') - get_j_force(g, mol, dm, cutoff=1e-14)).max() < 5e-8
+
+
+def test_j_engine_fp64_far_centers():
+    # hi - hi must be formed in FP64: FP32 subtraction rounds for distant centers (1e-8 relative error)
+    from pyscf import df
+    from pyscf.OpenCL import j_engine as je
+    mol = gto.M(atom='O 0.123 0 0; H 0 0.757 9.587; H 7.3 -0.757 0.587', basis='ccpvdz', verbose=0)
+    aux = df.addons.make_auxmol(mol, 'def2-universal-jfit')
+    c = np.random.default_rng(0).normal(size=aux.nao)
+    a = je.aux_dists(aux, c)
+    e = sum(np.einsum('ni,ni', t.h, je.potential(t, [(1, s) for s in a], 1e-16, 0)[:, :je.nherm(t.L)]) for t in a)
+    assert e == pytest.approx(c.dot(aux.intor('int2c2e')).dot(c), rel=1e-11)

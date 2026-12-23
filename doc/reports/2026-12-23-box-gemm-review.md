@@ -160,4 +160,32 @@ Whole step, `bench_md_steps.py`, median of 3 warm steps, SCF 4 threads, forces 8
 
 **Fixed: stale geometry.** `mf.reset(mol)` kept the GPU plan of the previous geometry, so `as_scanner()` (geometry optimisation, MD) silently used the old grid and AOs: 26 mHa error for H2O with O moved by 0.1 A. `reset()` now drops the plan and `get_veff` rebuilds it with the same profile, keeping the user's `conv_tol`. Earlier results from scanners with a GPU profile should be recomputed.
 
-Next target: the J force, now most of the force time. It needs derivative three-centre integrals on the GPU, which this repo does not have yet.
+The J force has since moved to the GPU, see section 10.
+
+## 10. Coulomb force on the GPU (`pyscf/OpenCL/j_engine.py`)
+
+McMurchie-Davidson J engine. AO primitive pairs contracted with D, and auxiliary primitives contracted with c, are expanded in Hermite Gaussians. One generated kernel per (target order, source order) computes the potential of one set at the centres of the other. Running it both ways gives all atomic forces, including the auxiliary response and the metric term. No integrals are stored.
+
+- Sources and targets are sorted by Schwarz bound. Bound > 1e-4: FP64; 1e-10 to 1e-4: FP32; below: skipped. Sums are FP64.
+- `get_j_force(..., engine='cpu'|'gpu'|'auto')`. The GPU gradient path uses `auto`: GPU if `nao^2 * naux > 2e6` and the Hermite order is <= 14, else the C routine of section 9. Small molecules are faster on the CPU.
+- Kernels compile on first use (1.6 s for 32 kernels with 8 threads, uncached), then come from the driver / pyopencl cache.
+
+| J force, 8 CPU threads | CPU (section 9) | GPU | GPU error (Ha/bohr) |
+|---|---:|---:|---:|
+| PTCDA 6-31g | 1602 ms | 190-210 ms | 1.8e-8 (minao D), 4.5e-8 (converged D) |
+| benzene cc-pVDZ | 125 ms | 69 ms | 4.2e-9 |
+
+Precision on PTCDA (minao D): all FP64 383 ms, 9.6e-9; FP64 above 1e-4 194 ms, 1.8e-8; all FP32 147 ms, 1.5e-6.
+
+**Bug found on the way:** hi/lo coordinates must be converted to FP64 *before* `hi - hi`. In FP32 that subtraction rounds for distant centres and limited even the FP64 pass to 1e-8 relative (3e-7 Ha/bohr on benzene). Finite differences showed libcint was right. The box kernels work in FP32 anyway and are not affected in this way. Test: `test_j_engine_fp64_far_centers`.
+
+Whole step (`bench_md_steps.py`, median of 3 warm steps, SCF 4 threads, forces 8 threads; `full` = serial DF setup + CPU forces, same GPU XC in the SCF):
+
+| System | setup | SCF | forces | total |
+|---|---:|---:|---:|---:|
+| PTCDA 6-31g | 2198 -> 761 | 1202 -> 1354 | 12667 -> 770 | 15.8 -> 2.9 s |
+| benzene cc-pVDZ | 85 -> 47 | 179 -> 143 | 645 -> 117 | 920 -> 309 ms |
+
+Total PTCDA force vs the CPU code at the same density: 1.1e-6 Ha/bohr.
+
+Next target: the SCF, now about half of the step.

@@ -330,10 +330,11 @@ def get_j(mf_grad, mol=None, dm=None, hermi=0):
     logger.timer(mf_grad, 'df vj', *t0)
     return vj
 
-def get_j_force(mf_grad, mol=None, dm=None, cutoff=1e-12):
+def get_j_force(mf_grad, mol=None, dm=None, cutoff=1e-12, engine='cpu'):
     '''Coulomb contribution to dE/dR, (natm,3): what ``get_j`` gives after contraction with ``dm``, incl. ``.aux``.
 
     Contracts screened int3c2e_ip1 on the fly instead of storing (3,nao,nao). ``dm`` must be one symmetric matrix.
+    engine: 'cpu' (libcint), 'gpu' (OpenCL/j_engine.py; has its own cutoff, error ~1e-8), 'auto' = 'gpu' where it is faster.
     '''
     if mol is None: mol = mf_grad.mol
     if dm is None: dm = mf_grad.base.make_rdm1()
@@ -359,6 +360,17 @@ def get_j_force(mf_grad, mol=None, dm=None, cutoff=1e-12):
         rho = numpy.hstack([dm_tril.dot(get_int3c((0, mol.nbas, 0, mol.nbas, b0, b1)))
                             for b0, b1, n in balance_partition(aux_loc, 240)])
     coef = scipy.linalg.solve(j2c, rho, assume_a='pos')
+
+    if engine == 'auto':
+        from pyscf.OpenCL.j_engine import max_order, MAX_L
+        engine = 'gpu' if nao**2 * auxmol.nao > 2e6 and max_order(mol, auxmol) <= MAX_L else 'cpu'
+    logger.debug(mf_grad, 'df J force on %s', engine)
+    if engine == 'gpu':
+        from pyscf.OpenCL.j_engine import df_j_force
+        de = df_j_force(mol, auxmol, dm, coef, mf_grad.auxbasis_response)
+        logger.timer(mf_grad, 'df J force', *t0)
+        return de
+    assert engine == 'cpu'
 
     pmol = mol + auxmol
     ip1 = mol._add_suffix('int3c2e_ip1')

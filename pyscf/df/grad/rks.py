@@ -52,7 +52,7 @@ def get_veff(ks_grad, mol=None, dm=None):
             if ks_grad.auxbasis_response:
                 aux = aux_jk
         else:
-            de += df_rhf_grad.get_j_force(ks_grad, mol, dm)
+            de += df_rhf_grad.get_j_force(ks_grad, mol, dm, engine='auto')
             veff = numpy.zeros((3,) + numpy.shape(dm))
         return lib.tag_array(veff, exc1_grid=None, exc1_atom=de, aux=aux)
 

@@ -10,11 +10,14 @@ from pyscf import dft, gto, md
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bench_md_scf_cycle import read_xyz
 from pyscf.OpenCL.gpu_profiles import apply_gpu_profile
+from pyscf.OpenCL.xc_grid import XCGridPlan
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--mol', default='PTCDA'); ap.add_argument('--basis', default='6-31g'); ap.add_argument('--steps', type=int, default=15); ap.add_argument('--dt-fs', type=float, default=1.)
-ap.add_argument('--T', type=float, default=300.); ap.add_argument('--df', help='df_build_mode, e.g. j_only or j_direct'); ap.add_argument('--old', action='store_true'); ap.add_argument('--tolg', type=float); ap.add_argument('--save', help='npy file for E_tot per step'); ap.add_argument('--profile', default='production_box_gemm_gto')
+ap.add_argument('--T', type=float, default=300.); ap.add_argument('--df', help='df_build_mode, e.g. j_only or j_direct'); ap.add_argument('--old', action='store_true'); ap.add_argument('--tolg', type=float); ap.add_argument('--vmat-eps', type=float, help='XCGridPlan.vmat_inc_eps, 0 = full vmat every cycle'); ap.add_argument('--save', help='npy file for E_tot per step'); ap.add_argument('--profile', default='production_box_gemm_gto')
 a = ap.parse_args()
+if a.vmat_eps is not None:
+    XCGridPlan.vmat_inc_eps = a.vmat_eps
 mol = gto.M(atom=read_xyz(a.mol), basis=a.basis, verbose=0)
 mf = dft.RKS(mol, xc='PBE').density_fit()
 mf.grids.level = 2

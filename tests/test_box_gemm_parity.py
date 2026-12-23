@@ -408,3 +408,19 @@ def test_direct_j_scf_forces_and_mode_choice():
     hyb = benzene_mf('PBE0')
     prepare_df_for_scf(hyb, build_mode='j_direct')
     assert hyb.with_df._j_direct is None and hyb.with_df._cderi is not None
+
+
+@pytest.mark.parametrize('profile', BOX)
+def test_incremental_vmat(profile):
+    # V after a chain of small and large density changes = V computed in one go; the skip error must not add up
+    mol, grids, dm, _ = system('benzene_dz')
+    inc, full = setup_plan(profile, mol, grids), setup_plan(profile, mol, grids)
+    full.vmat_inc_eps = 0
+    rng = np.random.default_rng(0)
+    for i in range(35):  # passes VMAT_FULL_EVERY
+        x = rng.normal(size=dm.shape) * (1e-1 if i == 20 else 1e-5)
+        d = dm * (1 + x + x.T)
+        v = inc.nr_rks_hermite_onthefly(d)[2]
+        if i in (1, 19, 20, 29, 34):
+            assert abs(v - full.nr_rks_hermite_onthefly(d)[2]).max() < 5e-6
+        v += 1  # callers add J in place

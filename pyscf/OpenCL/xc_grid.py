@@ -1564,14 +1564,20 @@ class XCGridPlan:
             k_rho = cl.Kernel(self.prg, rho_knl)
             k_rho.set_args(buf_coords4, *hermite_bufs[1:], buf_dm_cart, buf_atom_ao0, buf_atom_nao, buf_rho, *hermite_params)
         k_vmat_reduce = None
+        inc = {}
+        if need_box_gemm and self.xctype == 'GGA' and vmat_grid_splits > 1:  # incremental vmat, see wv_increment in box_gemm.cl
+            inc = {'buf_wv_ref': cl.Buffer(self.ctx, mf.READ_WRITE, 16 * ngrids), 'buf_dwv': cl.Buffer(self.ctx, mf.READ_WRITE, 16 * ngrids),
+                   'buf_tile_mask': cl.Buffer(self.ctx, mf.READ_WRITE, 4 * gtile_blk_mask.size), 'k_wv_inc': cl.Kernel(box_prg, 'wv_increment'), 'vmat_calls': 0}
+            inc['k_wv_inc'].set_args(buf_rho, buf_wv, inc['buf_wv_ref'], inc['buf_dwv'], box_bufs['buf_gtile_blk_mask'], inc['buf_tile_mask'], np.int32(ngrids), np.float32(-1))
+        buf_vmat_wv, buf_vmat_mask = inc.get('buf_dwv', buf_wv), inc.get('buf_tile_mask', box_bufs.get('buf_gtile_blk_mask'))
         if vmat_mode in _GTO_BOX_MODES:
             k_vmat = cl.Kernel(box_prg, vmat_knl)
             vmat_out_buf = buf_vmat_partial if vmat_grid_splits > 1 else buf_vmat
             k_vmat.set_args(buf_coords4, buf_atom_coords_box,
                             box_bufs['buf_sp_gto_range'], box_bufs['buf_sp_gto_prim'],
-                            box_bufs['buf_cart_meta'], buf_wv,
+                            box_bufs['buf_cart_meta'], buf_vmat_wv,
                             box_bufs['buf_sbox_ao_off'], box_bufs['buf_sbox_ao_list'],
-                            box_bufs['buf_gtile_blk_mask'], box_bufs['buf_vmat_tasks'],
+                            buf_vmat_mask, box_bufs['buf_vmat_tasks'],
                             vmat_out_buf,
                             np.int32(ncart), np.int32(ngrids), np.int32(box_g_per_split))
             if vmat_grid_splits > 1:
@@ -1585,8 +1591,8 @@ class XCGridPlan:
             vmat_out_buf = buf_vmat_partial if vmat_grid_splits > 1 else buf_vmat
             k_vmat.set_args(buf_coords4, buf_atom_coords_box,
                             box_bufs['buf_sp_rad_node'], box_bufs['buf_cart_meta'],
-                            buf_wv, box_bufs['buf_sbox_ao_off'], box_bufs['buf_sbox_ao_list'],
-                            box_bufs['buf_gtile_blk_mask'], box_bufs['buf_vmat_tasks'], vmat_out_buf,
+                            buf_vmat_wv, box_bufs['buf_sbox_ao_off'], box_bufs['buf_sbox_ao_list'],
+                            buf_vmat_mask, box_bufs['buf_vmat_tasks'], vmat_out_buf,
                             r0_f, inv_r0_f, inv_du_f,
                             np.int32(ao_eval.plan.nrad), np.int32(ncart), np.int32(ngrids),
                             np.int32(box_g_per_split))
@@ -1659,11 +1665,14 @@ class XCGridPlan:
             'vmat_sph32': np.empty((self.nao, self.nao), dtype=np.float32),
             'dm_cart32': np.empty((ncart, ncart), dtype=np.float32),
             'dm_tmp': np.empty((ncart, self.nao), dtype=np.float32),
-            **xc_gpu_bufs,
+            **xc_gpu_bufs, **inc,
         }
         self.last_timing = {}
         self._otf_ready = True
         return self
+
+    vmat_inc_eps = 1e-7  # wv_increment score below which a tile is skipped; 0 = full vmat in every call
+    VMAT_FULL_EVERY = 30
 
     def nr_rks_hermite_onthefly(self, dm, profile=False):
         if not getattr(self, '_otf_ready', False):
@@ -1701,6 +1710,15 @@ class XCGridPlan:
         ot_xc = {**ot, 'rho_host': ot['rho32_full'], 'wv_host': ot['wv_full'], 'weight64': ot['weight']}
         nelec, excsum = self._xc_after_rho(ot_xc, ngrids, self.xctype, timing=timing)
 
+        inc = 'k_wv_inc' in ot
+        if inc:  # integrate only the change of wv since the last call; profile=True always times a full one
+            full = profile or self.vmat_inc_eps <= 0 or ot['vmat_calls'] % self.VMAT_FULL_EVERY == 0
+            if full:
+                zero_buffer_gpu(ot['buf_wv_ref'], 4 * ngrids)
+                ot['vmat_calls'] = 0
+            ot['vmat_calls'] += 1
+            ot['k_wv_inc'].set_arg(7, np.float32(-1 if full else self.vmat_inc_eps))
+            cl.enqueue_nd_range_kernel(self.queue, ot['k_wv_inc'], (round_up(ngrids, 64),), (64,))
         if ot.get('k_vmat_reduce') is not None:
             if ot.get('zero_partial_vmat'):
                 zero_buffer_gpu(ot['buf_vmat_partial'], ot['vmat_grid_splits'] * ncart * ncart)
@@ -1733,6 +1751,9 @@ class XCGridPlan:
         vmat = ot['vmat_sph32'].astype(np.float64)
         if self.xctype == 'GGA':
             vmat = vmat + vmat.T
+        if inc:
+            ot['vmat_acc'] = vmat if full else ot['vmat_acc'] + vmat
+            vmat = ot['vmat_acc'].copy()  # callers add J in place
         _timing_record(timing, 'host_vmat_d2h', t0)
         if timing is not None:
             _finalize_gpu_timing(timing)

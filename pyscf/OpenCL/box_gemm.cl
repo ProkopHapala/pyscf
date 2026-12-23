@@ -1221,3 +1221,30 @@ __kernel void force_gga_box_gemm_gto(
         }
     }
 }
+
+// ============================================================
+// Incremental vmat: V is linear in wv, so only 64-pt tiles whose wv changed are integrated again.
+// Score = sum |wv - wv_ref| sqrt(rho): an occupied orbital is ~sqrt(rho), so this follows the orbital gradient.
+// A skipped tile keeps its wv_ref, so its error stays below eps and does not add up over calls. eps < 0: all tiles.
+// ============================================================
+__kernel void wv_increment(
+    __global const float *rho, __global const float *wv, __global float *wv_ref, __global float *dwv,
+    __global const uint *mask, __global uint *mask_out, int ngrids, float eps)
+{
+    const int g = get_global_id(0), t = get_group_id(0);
+    float s = 0.0f;
+    if (g < ngrids) {
+        for (int c = 0; c < 4; c++) s += fabs(wv[c * ngrids + g] - wv_ref[c * ngrids + g]);
+        s *= sqrt(fabs(rho[g]));
+    }
+    __local float l_s[64];
+    l_s[get_local_id(0)] = s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    s = 0.0f;
+    for (int i = 0; i < 64; i++) s += l_s[i];
+    const int act = s > eps;
+    if (get_local_id(0) == 0) mask_out[t] = act ? mask[t] : 0u;
+    if (act && g < ngrids) {
+        for (int c = 0; c < 4; c++) { int k = c * ngrids + g; dwv[k] = wv[k] - wv_ref[k]; wv_ref[k] = wv[k]; }
+    }
+}

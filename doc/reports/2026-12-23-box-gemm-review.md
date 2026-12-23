@@ -267,3 +267,13 @@ Tried, no gain: a separate OpenCL queue for J.
 Tried, no gain: J after XC instead of beside it (69 ms per cycle); submitting the first J stage before XC (70 ms). FP64 threshold 1e-3 instead of 1e-4: not faster, and 8e-7 error in J for H2S cc-pVTZ.
 
 **Gaussians vs splines.** Evaluating AO values alone (`fill_box_phi*`) takes the same time within a few percent: PTCDA 2.2 ms both, benzene cc-pVDZ 0.77 ms both. Whole XC call: PTCDA spline 45-51 ms, GTO 44-47 ms; benzene spline 7.4-8.7 ms, GTO 8.2-9.5 ms. Reasons to prefer GTO are accuracy (PTCDA dExc 5-9e-6 vs 1.0e-4 Ha) and no table setup, not speed. The mean contraction is short (2.42 primitives per Cartesian AO in PTCDA 6-31g); a long contraction would favour the spline, whose cost does not depend on it.
+
+## 14. Incremental XC matrix
+
+V_xc is linear in the grid potential `wv`; only the functional itself is not. `wv_increment` (`box_gemm.cl`) compares `wv` with the values already contained in V, tile by tile (64 points), and the vmat kernel integrates only the changed tiles; the host adds the change to V in FP64. Skipped changes stay in the comparison, so they cannot add up. Full integration on a new geometry, every 30 calls and with `profile=True`. Threshold `XCGridPlan.vmat_inc_eps = 1e-7`, 0 switches it off. GGA only.
+
+- Skip score: sum over the tile of |change of wv| sqrt(rho). At equal error in the orbital gradient (1e-5, PTCDA) it leaves 37% of the work; max|change| leaves 73%.
+- PTCDA 6-31g, both settings alternating in one process (4 steps each): XC + J per later cycle 70 -> 48 ms, step 1105 -> 970 ms. XC call alone 47 -> 32 ms; benzene cc-pVDZ 9.3 -> 7.2 ms. In separate `bench_md_nve.py` runs the gain was within the noise (+-100 ms).
+- Force error vs tight SCF unchanged: PTCDA 7.0e-6 (full: 8.4e-6), benzene 4.8e-6 (4.7e-6) Ha/bohr. Energy drift, benzene 250 fs: -1.7 vs -1.3 uHa/atom/ps.
+- 3e-7 is slightly faster per cycle (44 ms); from 1e-6 on, extra SCF cycles appear.
+- The density step is not incremental: 43-76% of its work would remain even at a loose threshold, and the skip decision would need a bound before the evaluation.

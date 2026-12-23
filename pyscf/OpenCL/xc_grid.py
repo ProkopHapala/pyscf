@@ -675,7 +675,7 @@ class XCGridPlan:
             t_eval = _time.perf_counter() - t_eval0
         buf_rho = cl.Buffer(self.ctx, mf.READ_WRITE, 4 * ngrids * FBYTES)
         buf_wv = cl.Buffer(self.ctx, mf.READ_WRITE, 4 * ngrids * FBYTES)
-        buf_vmat = None
+        buf_vmat = None if fused in ('tiled', 'coalesced', 'radial_precomp') else cl.Buffer(self.ctx, mf.READ_WRITE, nao * nao * FBYTES)  # fused kernels allocate their own below
         buf_aodm = [cl.Buffer(self.ctx, mf.READ_WRITE, blksize * nao * FBYTES) for _ in range(4)]
         buf_aow = cl.Buffer(self.ctx, mf.READ_WRITE, blksize * nao * FBYTES)
         buf_aodm_full = buf_aow_full = None
@@ -772,8 +772,9 @@ class XCGridPlan:
                                 buf_atom_ao0, buf_atom_nao, buf_vmat,
                                 np.int32(nao), np.int32(ngrids), np.int32(natoms))
             elif fused != 'radial_precomp':
-                k_rho.set_arg(5, buf_atom_ao0)
-                k_rho.set_arg(6, buf_atom_nao)
+                iarg = 2 if self.xctype == 'LDA' else 5
+                k_rho.set_arg(iarg, buf_atom_ao0)
+                k_rho.set_arg(iarg + 1, buf_atom_nao)
                 vmat_knl = 'vmat_lda_precomp_pair' if self.xctype == 'LDA' else 'vmat_gga_precomp_pair'
                 k_vmat = cl.Kernel(self.prg, vmat_knl)
                 if self.xctype == 'LDA':

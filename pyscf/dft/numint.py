@@ -468,7 +468,8 @@ def eval_rho2(mol, ao, mo_coeff, mo_occ, non0tab=None, xctype='LDA',
             rho[tau_idx] -= rho5 * .5
     return rho
 
-def _vv10nlc(rho, coords, vvrho, vvweight, vvcoords, nlc_pars):
+def _vv10nlc(rho, coords, vvrho, vvweight, vvcoords, nlc_pars, pair_sum=None):
+    # pair_sum: replacement of libdft.VXC_vv10nlc, e.g. OpenCL/vv10.py
     thresh=1e-8
 
     #output
@@ -536,18 +537,21 @@ def _vv10nlc(rho, coords, vvrho, vvweight, vvcoords, nlc_pars):
     #    U=numpy.sum(T)
     #    W=numpy.sum(T*R2)
     #    F*=-1.5
-    libdft.VXC_vv10nlc(F.ctypes.data_as(ctypes.c_void_p),
-                       U.ctypes.data_as(ctypes.c_void_p),
-                       W.ctypes.data_as(ctypes.c_void_p),
-                       vvcoords.ctypes.data_as(ctypes.c_void_p),
-                       coords.ctypes.data_as(ctypes.c_void_p),
-                       W0p.ctypes.data_as(ctypes.c_void_p),
-                       W0.ctypes.data_as(ctypes.c_void_p),
-                       K.ctypes.data_as(ctypes.c_void_p),
-                       Kp.ctypes.data_as(ctypes.c_void_p),
-                       RpW.ctypes.data_as(ctypes.c_void_p),
-                       ctypes.c_int(vvcoords.shape[0]),
-                       ctypes.c_int(coords.shape[0]))
+    if pair_sum is not None:
+        F, U, W = pair_sum(vvcoords, coords, W0p, W0, K, Kp, RpW)
+    else:
+        libdft.VXC_vv10nlc(F.ctypes.data_as(ctypes.c_void_p),
+                           U.ctypes.data_as(ctypes.c_void_p),
+                           W.ctypes.data_as(ctypes.c_void_p),
+                           vvcoords.ctypes.data_as(ctypes.c_void_p),
+                           coords.ctypes.data_as(ctypes.c_void_p),
+                           W0p.ctypes.data_as(ctypes.c_void_p),
+                           W0.ctypes.data_as(ctypes.c_void_p),
+                           K.ctypes.data_as(ctypes.c_void_p),
+                           Kp.ctypes.data_as(ctypes.c_void_p),
+                           RpW.ctypes.data_as(ctypes.c_void_p),
+                           ctypes.c_int(vvcoords.shape[0]),
+                           ctypes.c_int(coords.shape[0]))
     #exc is multiplied by Rho later
     exc[threshind] = Beta+0.5*F
     vxc[0,threshind] = Beta+F+1.5*(U*dKdR+W*dW0dR)

@@ -34,7 +34,7 @@ K = hyb K_full + (alpha-hyb) K_LR is fitted with the single operator v = [hyb + 
 - Error of Ex against four-center integrals (H2O, H2O-, benzene; SVP, TZVP): the same as PySCF's two separate fits within 0.5 uHa, 5 uHa for H2O-/TZVP. Energies therefore differ from CPU PySCF by a few uHa beyond FP32.
 - 3-ring anion, wB97X, grid 1, loaded machine: SCF 40.5 s (K on CPU) -> 9.2 s, energies 7 uHa apart; K 0.20 s per cycle.
 - **The metric of erf(w r)/r alone (LC-wPBE, wB97) is singular to rounding.** Its Cholesky factorization succeeds or fails by luck and is not unique; factorizing again in the force code gave forces wrong by 0.1 Ha/Bohr. Now eigenvalues decide the method, the factor is kept with the tensor, and `get_k_force` checks that factor and tensor belong together.
-- With VV10 (wB97X-V) SCF works with K on the GPU and VV10 on the CPU; forces take the old CPU path. Meta-GGA (wB97M-V) needs tau in the grid kernels.
+- VV10 and meta-GGA (wB97M-V) were added later, see `doc/reports/2026-12-24-wB97M-V-GPU.md`.
 
 ---
 

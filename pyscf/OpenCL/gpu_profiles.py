@@ -30,6 +30,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 
+import numpy as np
+
 # Profile record keys:
 #   label, description, mf_backend, df_backend, xc_path, setup_kw, scf_kw, accuracy
 
@@ -589,6 +591,18 @@ def _ensure_splitk_tile_config(setup_kw, quiet=True):
     init_device(tile_config=replace(tc, **changes), force_rebuild=True, quiet=quiet)
 
 
+def _build_nlcgrids(mf):
+    '''NLC grid on the GPU; reuses the points of mf.grids if both have the same settings, then VV10 shares its density and Vxc integration.'''
+    from pyscf.OpenCL.box_gemm import build_grids_gpu, can_build_grids_gpu
+    g, n = mf.grids, mf.nlcgrids
+    keys = ('level', 'atom_grid', 'prune', 'radi_method', 'becke_scheme', 'radii_adjust', 'alignment', 'cutoff')
+    if type(g) is type(n) and g.coords is not None and all(getattr(g, k) == getattr(n, k) for k in keys) and np.array_equal(g.atomic_radii, n.atomic_radii):
+        for k in ('coords', 'weights', 'atm_idx', 'quadrature_weights', 'non0tab', 'screen_index'):
+            setattr(n, k, getattr(g, k))
+    elif can_build_grids_gpu(n):
+        build_grids_gpu(n)
+
+
 def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
                       df_storage=None, require_df_incore=False, df_build_mode=None, xc_eval=None, k_backend=None, keep_scf_kw=False):
     '''Configure mf and prepare invariant XC/DF state before SCF.
@@ -636,6 +650,9 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
         mol = mf.mol
         if prof.get('gpu_grids') and mf.grids.coords is None and mf.small_rho_cutoff <= 1e-20 and can_build_grids_gpu(mf.grids):
             build_grids_gpu(mf.grids)
+        nlc = mf.do_nlc() and xc_path == 'onthefly' and str(prof['setup_kw'].get('rho_mode')).startswith('box_gemm')  # VV10 on the GPU
+        if nlc and mf.nlcgrids.coords is None and mf.small_rho_cutoff <= 1e-20:
+            _build_nlcgrids(mf)
         mf.initialize_grids(mol, dm)
         setup_kw = dict(prof.get('setup_kw', {}))
         if xc_eval is not None:
@@ -651,6 +668,8 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
             from pyscf.OpenCL.xc_grid import setup_xc_grid_gpu
             mf._xc_gpu_plan = setup_xc_grid_gpu(
                 mol, mf.grids, mf.xc, gpu_xc=gpu_xc, **setup_kw)
+            if nlc or mf._xc_gpu_plan.nlc is not None:
+                mf._xc_gpu_plan.setup_nlc(mf.nlcgrids, (mf.xc if mf._numint.libxc.is_nlc(mf.xc) else mf.nlc) if nlc else None, **setup_kw)
             mf._gpu_xc_path = 'onthefly'
         else:
             raise ValueError(f'profile {name!r}: xc_path={xc_path!r}')

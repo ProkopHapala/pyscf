@@ -66,7 +66,7 @@ GPU offload of the RKS exchange–correlation grid integral (ρ projection → P
 - XC limited to **LDA + GGA PBE / PBE0** on GPU eval path; other functionals fall back to CPU libxc (`xc_eval='cpu'`)
 
 - XC limited to **LDA + GGA PBE / PBE0** on GPU eval path; other functionals fall back to CPU libxc (`xc_eval='cpu'`)
-- **Meta-GGA / non-PBE hybrid functionals** not ported (`xc_eval='cpu'`); exact exchange of global and range-separated hybrids is on the GPU (`OpenCL/df_k.py`); VV10 is on the CPU
+- **Functionals other than PBE/PBE0** use CPU libxc (`xc_eval='cpu'`); exact exchange (`OpenCL/df_k.py`), tau of meta-GGAs and VV10 (`OpenCL/vv10.py`) are on the GPU, see `doc/reports/2026-12-24-wB97M-V-GPU.md`
 - Large molecules (nao≈300+): precomp χ can exceed GPU memory; OTF path required
 - Tile defaults tuned on **benzene / RTX 3090** — re-validate on other GPUs (`doc/reports/GPU_benchmark_1650.md` for GTX 1650; `sweep_splitk_tiles.py --quick`)
 - `WGS_VMAT` optimal value is **profile-specific** (128 for split-K; 256 default for OTF tiled)
@@ -115,7 +115,7 @@ CPU fast path for RKS grid XC on small molecules: OpenMP ρ and vmat in `libsmal
 - **Tiled rho → libxc → vmat** is not implemented — current GGA path makes two χ passes per `get_veff`
 - **vmat scales 3.9×** on 8 CPU (memory-bound GEMM vs ρ 5.9×)
 - **Python thread path** — do not extend; C-only policy
-- **MGGA / UKS / sparse screening** — not ported; LDA+GGA RKS only
+- **MGGA** — `production_box_gemm_gto` only; UKS works with all on-the-fly profiles
 
 Doc: `/home/prokop/git/pyscf/doc/smallDFT_cpu_path.md` · Benchmarks: `/home/prokop/git/pyscf/doc/reports/CPU_benchmark.md`
 

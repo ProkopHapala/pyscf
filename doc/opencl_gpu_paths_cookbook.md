@@ -102,7 +102,7 @@ Each row is one **independent knob**. In principle any combination is *attempted
 | `'auto'` / `'pbe_f32'` | float32 PBE (production) |
 | `'pbe_f64'` | float64 PBE (slower, tighter wv) |
 
-**⚠** GPU PBE path: PBE and its global hybrids (PBE0) only. Meta-GGA / other hybrids / range-separated → use CPU XC or extend kernels.
+**⚠** GPU PBE path: PBE and its global hybrids (PBE0) only. Everything else, incl. meta-GGA and VV10 (wB97M-V): `production_box_gemm_gto` with `xc_eval='cpu'` (density, Vxc, K, VV10 on the GPU, libxc on the CPU), see `reports/2026-12-24-wB97M-V-GPU.md`.
 
 ### 2.4 DF Coulomb (J)
 
@@ -143,7 +143,7 @@ Not a separate “path” — applies on top of any variant above.
 | `xc_eval='cpu'` | ✓ (debug) | ✓ (debug) | ✓ (debug) | ✓ |
 | `df_backend=2` (GPU J) | ✓ | ✓ | ✓ | ✓ |
 | LDA functional | ✓ | **⚠** coalesced/radial N/I | **⚠** | tiled OK |
-| Meta-GGA / non-PBE hybrid | CPU XC only | CPU XC only | CPU XC only | CPU XC only |
+| Meta-GGA / non-PBE hybrid (exception: `box_gemm_gto` + `xc_eval='cpu'`, see reports/2026-12-24-wB97M-V-GPU.md) | CPU XC only | CPU XC only | CPU XC only | CPU XC only |
 
 ### Synergy rules (reasonable paths)
 

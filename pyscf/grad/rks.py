@@ -112,7 +112,10 @@ def _gpu_xc_plan(ks_grad, grids):
     '''GPU plan of the SCF if it can do XC forces for this gradient object, else None (CPU path).'''
     mf = ks_grad.base
     plan = getattr(mf, '_xc_gpu_plan', None) if getattr(mf, 'backend', 1) & 2 else None
-    if plan is None or not getattr(plan, 'has_xc_force', False) or ks_grad.grid_response or mf.do_nlc():
+    if plan is None or not getattr(plan, 'has_xc_force', False) or ks_grad.grid_response:
+        return None
+    nlc = getattr(plan, 'nlc', None)  # VV10 on the GPU: (nlcgrids, coefficients)
+    if bool(mf.do_nlc()) != (nlc is not None) or (nlc is not None and (ks_grad.nlcgrids or mf.nlcgrids) is not nlc[0]):
         return None
     return plan if plan.mol is ks_grad.mol and plan.grids is grids else None
 

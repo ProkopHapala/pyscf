@@ -352,8 +352,10 @@ class XCGridPlan:
         self.xc_code = xc_code
         self.ni = numint.NumInt()
         self.xctype = self.ni._xc_type(xc_code)
-        if self.xctype not in ('LDA', 'GGA'):
+        if self.xctype not in ('LDA', 'GGA', 'MGGA'):
             raise NotImplementedError(f'xctype={self.xctype} not supported on GPU')
+        self.nvar = 5 if self.xctype == 'MGGA' else 4  # rows of rho and wv: value, gradient, tau
+        self.nlc = None  # see setup_nlc
         self.nao = mol.nao_nr()
         self.ngrids = grids.coords.shape[0]
         self.blk = min(int(blk), max(1, self.ngrids))
@@ -593,6 +595,8 @@ class XCGridPlan:
           gemm: full-grid GEMM + contract (slow fallback).
           False: Python block loop + tiled matmul.
         '''
+        if self.xctype == 'MGGA':
+            raise NotImplementedError('Meta-GGA on the GPU needs rho_mode and vmat_mode box_gemm_gto')
         if fused is True:
             fused = 'tiled'
         if fused in ('coalesced', 'radial_precomp') and self.xctype != 'GGA':
@@ -910,12 +914,10 @@ class XCGridPlan:
         prec = st['xc_gpu_prec']
         if prec == 'pbe_f32':
             def _pbe_f32():
-                _knl(self.prg, 'pbe_xc_f32')(
+                _knl(self.prg, 'pbe_xc_unpol_f32')(
                     self.queue, (round_up(ngrids, TILE),), (TILE,),
                     st['buf_rho'], st['buf_exc'], st['buf_vrho'], st['buf_vsigma'], np.int32(ngrids), np.float32(_pbe_x_scale(self.xc_code)))
-                _knl(self.prg, 'sanitize_pbe_xc_f32')(
-                    self.queue, (round_up(ngrids, TILE),), (TILE,),
-                    st['buf_exc'], st['buf_vrho'], st['buf_vsigma'], np.int32(ngrids))
+                # sanitize_pbe_xc_f32 is gone from here: it hid NaN at rho < 4e-7 as zero potential
                 _knl(self.prg, 'compute_wv_gga_f32')(
                     self.queue, (round_up(ngrids, TILE),), (TILE,),
                     st['buf_weight'], st['buf_vrho'], st['buf_vsigma'], st['buf_rho'],
@@ -944,11 +946,22 @@ class XCGridPlan:
         profile_call(self.queue, _reduce, timing, 'gpu_xc_reduce', 'gpu_xc_reduce_cl')
         return out['nelec'], out['excsum']
 
+    def _eval_xc_host(self, rho, spin=0):
+        '''Energy per electron and potential in FP64 from rho ([2,] nvar, ngrids): libxc on the CPU + VV10 if it shares this grid.'''
+        exc, vxc = (0., 0.) if self.nlc_only else self.ni.eval_xc_eff(self.xc_code, rho, deriv=1, xctype=self.xctype, spin=spin)[:2]
+        if self.nlc is not None and self._nlc_plan is None:
+            from .vv10 import exc_vxc
+            e, v = exc_vxc(rho[:4] if spin == 0 else rho[:, :4].sum(axis=0), self.grids.coords, self.grids.weights, self.nlc[1])
+            exc = exc + e
+            vxc = v if self.nlc_only else vxc + np.concatenate([v, np.zeros((self.nvar - 4, self.ngrids))])
+        return exc, vxc
+
     def _xc_libxc_cpu(self, st, ngrids, xctype, timing=None):
         '''Debug path: D2H rho, CPU libxc, H2D weighted vxc into buf_wv.'''
         ni = self.ni
+        nv = self.nvar
         t0 = _time.perf_counter()
-        cl.enqueue_copy(self.queue, st['rho_host'][:4 * ngrids], st['buf_rho']).wait()
+        cl.enqueue_copy(self.queue, st['rho_host'][:nv * ngrids], st['buf_rho']).wait()
         _timing_record(timing, 'host_rho_d2h', t0)
         t0 = _time.perf_counter()
         weight32 = st['weight32']
@@ -962,16 +975,16 @@ class XCGridPlan:
             st['wv_host'][:ngrids] = weight32 * vxc.astype(np.float32)
             cl.enqueue_copy(self.queue, st['buf_wv'], st['wv_host'][:ngrids])
         else:
-            rho64 = st['rho_host'][:4 * ngrids].reshape(4, ngrids).astype(np.float64)
-            evfk = ni.eval_xc_eff(self.xc_code, rho64, deriv=1, xctype='GGA', spin=0)
-            exc, vxc = evfk[0], evfk[1]
+            rho64 = st['rho_host'][:nv * ngrids].reshape(nv, ngrids).astype(np.float64)
+            exc, vxc = self._eval_xc_host(rho64)
             den = rho64[0] * weight64
             nelec = float(den.sum())
             excsum = float(np.dot(den, exc))
-            wv = st['wv_host'][:4 * ngrids].reshape(4, ngrids)
+            wv = st['wv_host'][:nv * ngrids].reshape(nv, ngrids)
             wv[:] = weight32[np.newaxis, :] * np.ascontiguousarray(vxc, dtype=np.float32)
             wv[0] *= 0.5
-            cl.enqueue_copy(self.queue, st['buf_wv'], st['wv_host'][:4 * ngrids])
+            wv[4:] *= 0.5  # tau = 1/2 sum |grad|^2
+            cl.enqueue_copy(self.queue, st['buf_wv'], st['wv_host'][:nv * ngrids])
         _timing_record(timing, 'host_xc_libxc', t0)
         return nelec, excsum
 
@@ -1288,9 +1301,12 @@ class XCGridPlan:
             raise ValueError(f"rho_mode must be 'hermite', 'radial_screened', or in {_BOX_MODES}; got {rho_mode!r}")
         if vmat_mode not in ('otf', 'radial_precomp', 'radial_screened') + _BOX_MODES:
             raise ValueError(f"vmat_mode must be 'otf', 'radial_precomp', 'radial_screened', or in {_BOX_MODES}; got {vmat_mode!r}")
-        if (rho_mode in ('radial_screened',) + _BOX_MODES or vmat_mode in ('radial_precomp', 'radial_screened') + _BOX_MODES) and self.xctype != 'GGA':
+        if (rho_mode in ('radial_screened',) + _BOX_MODES or vmat_mode in ('radial_precomp', 'radial_screened') + _BOX_MODES) and self.xctype not in ('GGA', 'MGGA'):
             raise NotImplementedError(f'rho_mode={rho_mode}/vmat_mode={vmat_mode} requires GGA')
         pure_gto_box = (rho_mode in _GTO_BOX_MODES) and (vmat_mode in _GTO_BOX_MODES)
+        if self.xctype == 'MGGA' and not pure_gto_box:
+            raise NotImplementedError(f'Meta-GGA on the GPU needs rho_mode and vmat_mode box_gemm_gto; got {rho_mode}, {vmat_mode}')
+        nvar = self.nvar
         mf = cl.mem_flags
         fbytes = np.dtype(np.float32).itemsize
         dbytes = np.dtype(np.float64).itemsize
@@ -1449,7 +1465,7 @@ class XCGridPlan:
             ao_act64, box_ao_off, box_ao_list = build_box_ao_mask_64(self.grids.coords, sh_pos, sh_rcut, sh_cart_owner)
             phi_bytes = max(int(box_ao_list.size), 1) * 64 * fbytes if rho_mode in _BOX_MODES else 0
             phi_bytes = phi_bytes if phi_bytes <= phi_cache_mb * 2**20 else 0
-            box_prg = get_box_gemm_prg(self.ctx, gto_fast_exp=gto_fast_exp, phi_cache=phi_bytes > 0)
+            box_prg = get_box_gemm_prg(self.ctx, gto_fast_exp=gto_fast_exp, phi_cache=phi_bytes > 0, mgga=self.xctype == 'MGGA')
             max_vmat_splits = max(16, (256 * 1024 * 1024) // max(ncart * ncart * 4, 1))
             eff_vmat_splits = min(vmat_grid_splits, max_vmat_splits)
             sbox_ao_off, sbox_ao_list, gtile_blk_mask, vmat_tasks, box_g_per_split, box_vmat_splits = build_vmat_superbox_plan(
@@ -1506,8 +1522,8 @@ class XCGridPlan:
         buf_dm_cart = buf_dm_sph if (need_box_gemm and is_c2s_eye) else cl.Buffer(self.ctx, mf.READ_ONLY, ncart * ncart * fbytes)
         buf_atom_ao0 = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, atom_ao0.nbytes, atom_ao0)
         buf_atom_nao = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, atom_nao.nbytes, atom_nao)
-        buf_rho = cl.Buffer(self.ctx, mf.READ_WRITE, 4 * ngrids * fbytes)
-        buf_wv = cl.Buffer(self.ctx, mf.READ_WRITE, 4 * ngrids * fbytes)
+        buf_rho = cl.Buffer(self.ctx, mf.READ_WRITE, nvar * ngrids * fbytes)
+        buf_wv = cl.Buffer(self.ctx, mf.READ_WRITE, nvar * ngrids * fbytes)
         buf_vmat = cl.Buffer(self.ctx, mf.READ_WRITE, ncart * ncart * fbytes)
         if vmat_mode in ('radial_precomp', 'radial_screened') + _BOX_MODES and vmat_grid_splits > 1:
             buf_vmat_partial = cl.Buffer(self.ctx, mf.READ_WRITE, vmat_grid_splits * ncart * ncart * fbytes)
@@ -1570,8 +1586,8 @@ class XCGridPlan:
             k_rho.set_args(buf_coords4, *hermite_bufs[1:], buf_dm_cart, buf_atom_ao0, buf_atom_nao, buf_rho, *hermite_params)
         k_vmat_reduce = None
         inc = {}
-        if need_box_gemm and self.xctype == 'GGA' and vmat_grid_splits > 1:  # incremental vmat, see wv_increment in box_gemm.cl
-            inc = {'buf_wv_ref': cl.Buffer(self.ctx, mf.READ_WRITE, 16 * ngrids), 'buf_dwv': cl.Buffer(self.ctx, mf.READ_WRITE, 16 * ngrids),
+        if need_box_gemm and self.xctype != 'LDA' and vmat_grid_splits > 1:  # incremental vmat, see wv_increment in box_gemm.cl
+            inc = {'buf_wv_ref': cl.Buffer(self.ctx, mf.READ_WRITE, 4 * nvar * ngrids), 'buf_dwv': cl.Buffer(self.ctx, mf.READ_WRITE, 4 * nvar * ngrids),
                    'buf_tile_mask': cl.Buffer(self.ctx, mf.READ_WRITE, 4 * gtile_blk_mask.size), 'k_wv_inc': cl.Kernel(box_prg, 'wv_increment'), 'vmat_calls': 0}
             inc['k_wv_inc'].set_args(buf_rho, buf_wv, inc['buf_wv_ref'], inc['buf_dwv'], box_bufs['buf_gtile_blk_mask'], inc['buf_tile_mask'], np.int32(ngrids), np.float32(-1))
         buf_vmat_wv, buf_vmat_mask = inc.get('buf_dwv', buf_wv), inc.get('buf_tile_mask', box_bufs.get('buf_gtile_blk_mask'))
@@ -1663,9 +1679,9 @@ class XCGridPlan:
             'rho_global': rho_global, 'rho_local': rho_local,
             'vmat_global': vmat_global, 'vmat_local': vmat_local,
             'use_pair_kernels': use_pair,
-            'rho32_full': np.empty(4 * ngrids, dtype=np.float32),
-            'rho_full': np.empty((4, ngrids), dtype=np.float64),
-            'wv_full': np.empty(4 * ngrids, dtype=np.float32),
+            'rho32_full': np.empty(nvar * ngrids, dtype=np.float32),
+            'rho_full': np.empty((nvar, ngrids), dtype=np.float64),
+            'wv_full': np.empty(nvar * ngrids, dtype=np.float32),
             'vmat_cart32': np.empty((ncart, ncart), dtype=np.float32),
             'vmat_sph32': np.empty((self.nao, self.nao), dtype=np.float32),
             'dm_cart32': np.empty((ncart, ncart), dtype=np.float32),
@@ -1678,6 +1694,28 @@ class XCGridPlan:
 
     vmat_inc_eps = 1e-7  # wv_increment score below which a tile is skipped; 0 = full vmat in every call
     VMAT_FULL_EVERY = 30
+
+    def setup_nlc(self, nlcgrids, nlc_code, **setup_kw):
+        '''Include VV10 of the functional nlc_code (None: no VV10) in energies, potentials and forces of the on-the-fly methods. Call after setup_onthefly().
+
+        If nlcgrids has the same points as the XC grid and the functional runs on the host, VV10 joins its potential; otherwise it gets a plan of its own.
+        '''
+        self.nlc = self._nlc_plan = None
+        if nlc_code is None:
+            return self
+        if not self.has_xc_force:
+            raise NotImplementedError('VV10 on the GPU needs a box_gemm* rho_mode')
+        coefs = self.ni.nlc_coeff(nlc_code)
+        same = np.array_equal(nlcgrids.coords, self.grids.coords) and np.array_equal(nlcgrids.weights, self.grids.weights)
+        if not (same and self.otf['xc_eval_mode'] == 'cpu'):
+            plan = self._nlc_plan = XCGridPlan(self.mol, nlcgrids, nlc_code)
+            plan.xctype, plan.nvar, plan.nlc_only, plan.nlc = 'GGA', 4, True, (nlcgrids, coefs)
+            plan.setup_onthefly(**{**setup_kw, 'xc_eval': 'cpu'})
+        self.nlc = (nlcgrids, coefs)
+        return self
+
+    _nlc_plan = None
+    nlc_only = False
 
     def nr_rks_hermite_onthefly(self, dm, profile=False):
         if not getattr(self, '_otf_ready', False):
@@ -1714,7 +1752,11 @@ class XCGridPlan:
 
         ot_xc = {**ot, 'rho_host': ot['rho32_full'], 'wv_host': ot['wv_full'], 'weight64': ot['weight']}
         nelec, excsum = self._xc_after_rho(ot_xc, ngrids, self.xctype, timing=timing)
-        return nelec, excsum, self._vmat_from_wv(timing, profile)
+        vmat = self._vmat_from_wv(timing, profile)
+        if self._nlc_plan is not None:
+            _, enlc, vnlc = self._nlc_plan.nr_rks_hermite_onthefly(dm)
+            excsum, vmat = excsum + enlc, vmat + vnlc
+        return nelec, excsum, vmat
 
     def _vmat_from_wv(self, timing=None, profile=False):
         '''Vxc matrix (nao, nao) from the weighted potential in ``otf['buf_wv']``; shared by RKS and each spin of UKS.'''
@@ -1727,7 +1769,7 @@ class XCGridPlan:
         if inc:  # integrate only the change of wv since the last call; profile=True always times a full one
             full = profile or self.vmat_inc_eps <= 0 or ot['vmat_calls'] % self.VMAT_FULL_EVERY == 0
             if full:
-                zero_buffer_gpu(ot['buf_wv_ref'], 4 * ngrids)
+                zero_buffer_gpu(ot['buf_wv_ref'], self.nvar * ngrids)
                 ot['vmat_calls'] = 0
             ot['vmat_calls'] += 1
             ot['k_wv_inc'].set_arg(7, np.float32(-1 if full else self.vmat_inc_eps))
@@ -1762,7 +1804,7 @@ class XCGridPlan:
             _gpu_vmat_cart_to_sph(buf_c2s, ot['buf_vmat'], ot['buf_c2s_scratch'], ot['buf_vmat_sph'], nao, ncart)
         cl.enqueue_copy(self.queue, ot['vmat_sph32'], ot['buf_vmat_sph']).wait()
         vmat = ot['vmat_sph32'].astype(np.float64)
-        if self.xctype == 'GGA':
+        if self.xctype != 'LDA':
             vmat = vmat + vmat.T
         if inc:
             ot['vmat_acc'] = vmat if full else ot['vmat_acc'] + vmat
@@ -1780,11 +1822,11 @@ class XCGridPlan:
         ot = self.otf
         ngrids = self.ngrids
         gpu_xc = ot['xc_eval_mode'] == 'gpu'
-        if self.xctype != 'GGA' or (gpu_xc and ot['xc_gpu_prec'] != 'pbe_f32'):
-            raise NotImplementedError(f"GPU UKS: GGA only, FP32 PBE or xc_eval='cpu'; got {self.xc_code} ({self.xctype}, {ot['xc_gpu_prec']})")
+        if self.xctype == 'LDA' or (gpu_xc and ot['xc_gpu_prec'] != 'pbe_f32'):
+            raise NotImplementedError(f"GPU UKS: GGA or meta-GGA, FP32 PBE or xc_eval='cpu'; got {self.xc_code} ({self.xctype}, {ot['xc_gpu_prec']})")
         dm32 = np.ascontiguousarray(dm, dtype=np.float32)
         assert dm32.shape == (2, self.nao, self.nao), dm32.shape
-        nb = 16 * ngrids  # bytes of (value, gradient) in FP32
+        nb = 4 * self.nvar * ngrids  # bytes of (value, gradient, [tau]) in FP32
         if 'buf_wv_s' not in ot:
             mf = cl.mem_flags
             for k in ('buf_rho_s', 'buf_wv_s'):
@@ -1804,12 +1846,13 @@ class XCGridPlan:
             profile_call(self.queue, _xc, timing, 'gpu_xc_pbe', 'gpu_xc_pbe_cl')
             return tuple(out)
         t0 = _time.perf_counter()
-        rho32 = np.empty((2, 4, ngrids), dtype=np.float32)
+        rho32 = np.empty((2, self.nvar, ngrids), dtype=np.float32)
         for s in range(2):
             cl.enqueue_copy(self.queue, rho32[s], ot['buf_rho_s'][s]).wait()
-        exc, vxc = self.ni.eval_xc_eff(self.xc_code, rho32.astype(np.float64), deriv=1, xctype='GGA', spin=1)[:2]
+        exc, vxc = self._eval_xc_host(rho32.astype(np.float64), spin=1)
         wv = np.ascontiguousarray(ot['weight'] * vxc, dtype=np.float32)
         wv[:, 0] *= 0.5
+        wv[:, 4:] *= 0.5  # tau = 1/2 sum |grad|^2
         for s in range(2):
             cl.enqueue_copy(self.queue, ot['buf_wv_s'][s], wv[s]).wait()
         n = rho32[:, 0].sum(axis=0, dtype=np.float64)
@@ -1827,7 +1870,7 @@ class XCGridPlan:
         rks_state = {k: ot[k] for k in inc_keys if k in ot}
         vmat = np.empty((2, self.nao, self.nao))
         for s in range(2):
-            cl.enqueue_copy(self.queue, ot['buf_wv'], ot['buf_wv_s'][s], byte_count=16 * self.ngrids)
+            cl.enqueue_copy(self.queue, ot['buf_wv'], ot['buf_wv_s'][s], byte_count=4 * self.nvar * self.ngrids)
             if ot['inc_s'][s]:
                 ot.update(ot['inc_s'][s])
                 ot['k_wv_inc'].set_arg(2, ot['buf_wv_ref'])
@@ -1839,6 +1882,9 @@ class XCGridPlan:
             ot['k_wv_inc'].set_arg(2, ot['buf_wv_ref'])
         if profile:
             self.last_timing = _finalize_gpu_timing({k: sum(t.get(k, 0.0) for t in timings) for k in set().union(*timings)})
+        if self._nlc_plan is not None:
+            _, enlc, vnlc = self._nlc_plan.nr_rks_hermite_onthefly(dm[0] + dm[1])
+            excsum, vmat = excsum + enlc, vmat + vnlc
         return nelec, excsum, vmat
 
     def nr_uks_xc_force(self, dm):
@@ -1849,9 +1895,9 @@ class XCGridPlan:
         de = 0
         for s in range(2):
             self._upload_dm_cart(np.ascontiguousarray(dm[s], dtype=np.float32))
-            cl.enqueue_copy(self.queue, self.otf['buf_wv'], self.otf['buf_wv_s'][s], byte_count=16 * self.ngrids)
+            cl.enqueue_copy(self.queue, self.otf['buf_wv'], self.otf['buf_wv_s'][s], byte_count=4 * self.nvar * self.ngrids)
             de = de + self._xc_force_from_wv()
-        return de
+        return de if self._nlc_plan is None else de + self._nlc_plan.nr_rks_xc_force(dm[0] + dm[1])
 
     def _upload_dm_cart(self, dm32):
         '''H2D density matrix and its Cartesian transform into ``otf['buf_dm_cart']``.'''
@@ -1886,7 +1932,8 @@ class XCGridPlan:
         _timing_record(timing, 'gpu_dm_cart', t0)
         profile_kernel(self.queue, ot['k_rho'], ot['rho_global'], ot['rho_local'], timing, 'gpu_rho', 'gpu_rho_cl')
         self._xc_after_rho({**ot, 'rho_host': ot['rho32_full'], 'wv_host': ot['wv_full'], 'weight64': ot['weight']}, ngrids, self.xctype, timing=timing)
-        return self._xc_force_from_wv(timing)
+        de = self._xc_force_from_wv(timing)
+        return de if self._nlc_plan is None else de + self._nlc_plan.nr_rks_xc_force(dm)
 
     def _xc_force_from_wv(self, timing=None):
         '''XC force (natm, 3) from ``otf['buf_wv']`` and ``otf['buf_dm_cart']``; shared by RKS and each spin of UKS.'''
@@ -1900,7 +1947,7 @@ class XCGridPlan:
             assert np.array_equal(meta[:, [0, 2]], ot['box_cart_meta'][:, [0, 2]]), 'Cartesian AO order mismatch'
             bufs = [cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=gto_info[k]) for k in ('sp_gto_range', 'sp_gto_prim', 'cart_meta')]
             ot['ao_force32'] = np.empty((max(ot['box_ao_list'].size, 1), 4), dtype=np.float32)
-            ot['buf_ao_force'] = cl.Buffer(self.ctx, mf.WRITE_ONLY, ot['ao_force32'].nbytes)
+            ot['buf_ao_force'] = cl.Buffer(self.ctx, mf.READ_WRITE, ot['ao_force32'].nbytes)
             ot['box_ao_atom'] = meta[ot['box_ao_list'], 0]
             ot['force_bufs'] = bufs  # clSetKernelArg does not retain buffers
             ot['k_force'] = cl.Kernel(ot['box_prg'], 'force_gga_box_gemm_gto')
@@ -1937,8 +1984,8 @@ class XCGridPlan:
         _gpu_sync(self.queue)
         _timing_record(timing, 'gpu_rho', t0)
         t0 = _time.perf_counter()
-        cl.enqueue_copy(self.queue, ot['rho32_full'][:4 * ngrids], ot['buf_rho']).wait()
-        rho = ot['rho32_full'][:4 * ngrids].reshape(4, ngrids).astype(np.float64)
+        cl.enqueue_copy(self.queue, ot['rho32_full'], ot['buf_rho']).wait()
+        rho = ot['rho32_full'].reshape(self.nvar, ngrids).astype(np.float64)
         _timing_record(timing, 'host_rho_d2h', t0)
         if timing is not None:
             _finalize_gpu_timing(timing)

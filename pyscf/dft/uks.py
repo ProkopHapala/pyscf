@@ -53,7 +53,8 @@ def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
     incremental_jk = (ks._eri is None and ks.direct_scf and
                       getattr(vhf_last, 'vj', None) is not None)
     j_future = None
-    if (backend == 2 and hermi != 2 and (not ni.libxc.is_hybrid_xc(ks.xc) or rks._hybrid_overlaps_j(ks)) and not ks.do_nlc()
+    gpu_nlc = rks._gpu_nlc(ks)
+    if (backend == 2 and hermi != 2 and (not ni.libxc.is_hybrid_xc(ks.xc) or rks._hybrid_overlaps_j(ks)) and (not ks.do_nlc() or gpu_nlc)
         and getattr(getattr(ks, 'with_df', None), 'backend', 1) == 1 and getattr(ks, 'overlap_j_xc', True)):
         # CPU DF-J of the total density on the worker thread while the GPU does XC, as in rks.get_veff
         ddm = dm - numpy.asarray(dm_last) if incremental_jk else dm
@@ -73,7 +74,7 @@ def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
             if backend & 2:
                 logger.info(ks, 'GPU/CPU comparison: nelec_err=%.2e exc_err=%.2e vxc_max_err=%.2e', abs(sum(n) - n_gpu), abs(exc - exc_gpu), abs(vxc - vxc_gpu).max())
         logger.debug(ks, 'nelec by numeric integration = %s', n)
-        if ks.do_nlc():
+        if ks.do_nlc() and not gpu_nlc:
             if ni.libxc.is_nlc(ks.xc):
                 xc = ks.xc
             else:

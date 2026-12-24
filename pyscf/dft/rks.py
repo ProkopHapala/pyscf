@@ -51,6 +51,16 @@ def _hybrid_overlaps_j(ks):
     return overlaps_cpu_j(ks)
 
 
+def _gpu_nlc(ks):
+    '''True if the GPU XC plan includes VV10, so it must not be added again.'''
+    plan = ks.__dict__.get('_xc_gpu_plan') if getattr(ks, 'backend', 1) & 2 else None
+    if getattr(plan, 'nlc', None) is None:
+        return False
+    if not ks.do_nlc() or ks.backend != 2 or plan.nlc[0] is not ks.nlcgrids:
+        raise RuntimeError('nlc, nlcgrids or backend changed after the GPU setup; apply the GPU profile again (VV10 on the GPU needs backend=2)')
+    return True
+
+
 def _gpu_rsh_k(ks):
     if getattr(getattr(ks, 'with_df', None), 'k_backend', 1) != 2:
         return False
@@ -90,7 +100,7 @@ def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
 
     Overlap (``ks.overlap_j_xc``, default True when applicable):
         For ``backend==2`` (NVIDIA OpenCL GPU XC) with CPU DF-J
-        (``with_df.backend==1``), pure DFT or hybrid with GPU K (``with_df.k_backend==2``), no NLC, CPU ``get_j`` runs
+        (``with_df.backend==1``), pure DFT or hybrid with GPU K (``with_df.k_backend==2``), VV10 absent or on the GPU, CPU ``get_j`` runs
         concurrently with GPU XC. Wall ≈ max(t_XC, t_J) instead of t_XC+t_J.
         Set ``mf.overlap_j_xc = False`` to force serial for debugging.
     '''
@@ -110,12 +120,13 @@ def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
     backend = getattr(ks, 'backend', 1)  # 1=CPU, 2=GPU, 3=both
     hybrid = hermi != 2 and ni.libxc.is_hybrid_xc(ks.xc)
     df_backend = getattr(getattr(ks, 'with_df', None), 'backend', 1)
+    gpu_nlc = _gpu_nlc(ks)
     # GPU XC (NVIDIA OpenCL) || CPU f64 DF-J — independent given dm / Δdm.
     overlap_j = (
         backend == 2
         and hermi != 2
         and (not hybrid or _hybrid_overlaps_j(ks))
-        and not ks.do_nlc()
+        and (not ks.do_nlc() or gpu_nlc)
         and df_backend == 1
         and getattr(ks, 'overlap_j_xc', True)
     )
@@ -169,7 +180,7 @@ def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
         elif backend == 2:
             n, exc, vxc = n_gpu, exc_gpu, vxc_gpu
         logger.debug(ks, 'nelec by numeric integration = %s', n)
-        if ks.do_nlc():
+        if ks.do_nlc() and not gpu_nlc:
             if ni.libxc.is_nlc(ks.xc):
                 xc = ks.xc
             else:

@@ -79,3 +79,20 @@ __kernel void pbe_xc_pol_f32(
     wv_a[g] = wa.w; wv_a[ngrids + g] = wa.x; wv_a[2 * ngrids + g] = wa.y; wv_a[3 * ngrids + g] = wa.z;
     wv_b[g] = wb.w; wv_b[ngrids + g] = wb.x; wv_b[2 * ngrids + g] = wb.y; wv_b[3 * ngrids + g] = wb.z;
 }
+
+// Unpolarized PBE from the formulas above (ra = rb = rho/2), same arguments as pbe_xc_f32 of pbe.cl, which gives NaN below rho ~ 4e-7.
+// Those points matter for diffuse basis functions: Vxc of water/def2-TZVPD was off by 8e-4 Ha when they were zeroed.
+__kernel void pbe_xc_unpol_f32(
+    __global const float *rho_in, __global float *exc, __global float *vrho, __global float *vsigma, int ngrids, float cx)
+{
+    const int g = get_global_id(0);
+    if (g >= ngrids) return;
+    const float n = rho_in[g], r = 0.5f * n;
+    const float3 d = (float3)(rho_in[ngrids + g], rho_in[2 * ngrids + g], rho_in[3 * ngrids + g]);
+    float4 c = 0.0f;
+    float3 x = 0.0f;
+    if (n >= 1e-10f) { const float s = dot(d, d); c = pbe_c_pol_f32(r, r, s); x = cx * pbe_x_spin_f32(r, 0.25f * s); }
+    exc[g] = x.x + c.x;
+    vrho[g] = x.y + c.y;
+    vsigma[g] = 0.5f * x.z + c.w;
+}

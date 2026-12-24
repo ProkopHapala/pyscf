@@ -38,7 +38,7 @@ import numpy as np
 # |g| is what limits forces (max|dF| ~ 1e-5 at 5e-5); E has ~2e-6 Ha FP32 noise, so a tighter conv_tol only adds cycles.
 # conv_check is an extra undamped diagonalization: costs a cycle and makes the forces of small-gap molecules worse.
 J_MODES = ('j_only', 'j_direct', 'j_auto')  # DF build modes without a whitened `_cderi`
-BOX_SCF_KW = {'conv_tol': 1e-5, 'conv_tol_grad': 5e-5, 'conv_check': False, 'dm_extrapolation': 6, 'overlap_j_xc': True}
+BOX_SCF_KW = {'conv_tol': 1e-5, 'conv_tol_grad': 5e-5, 'conv_check': False, 'dm_extrapolation': 6, 'orbital_update': 1, 'overlap_j_xc': True}
 
 GPU_PROFILES = {
     'cpu_reference': {

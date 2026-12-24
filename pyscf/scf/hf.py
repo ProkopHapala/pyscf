@@ -1603,6 +1603,25 @@ class SCF_Scanner(lib.SinglePointScanner):
         if mf_obj.dm_extrapolation:
             from pyscf.scf.dm_extrapolate import DMExtrapolator
             self._dm_extrapolator = DMExtrapolator(mf_obj.dm_extrapolation)
+        self._orbital_updater = None
+        if mf_obj.orbital_update:
+            from pyscf.scf import orbital_update, rohf, uhf
+            if self._dm_extrapolator is None or not isinstance(mf_obj, (RHF, uhf.UHF)) or isinstance(mf_obj, rohf.ROHF):
+                raise NotImplementedError('orbital_update needs dm_extrapolation and RHF/RKS or UHF/UKS')
+            self._orbital_updater = orbital_update.OrbitalUpdate()
+
+    def eig(self, h, s, overwrite=False, x=None):
+        if self._orbital_updater is None:
+            return super().eig(h, s, overwrite, x)
+        return self._orbital_updater.eig(self, super().eig, h, s, x)
+
+    def check_linear_dependency(self, s, verbose=None):
+        extrap = self._dm_extrapolator
+        if extrap is not None and numpy.array_equal(s, getattr(extrap, '_s', None)):
+            w, u = extrap._wu
+            if w[0] > max(1e-10 * w[-1], overlap_zero_eigenvalue_threshold):  # nothing to remove or to warn about: do not diagonalize again
+                return u / numpy.sqrt(w)
+        return super().check_linear_dependency(s, verbose)
 
     def __call__(self, mol_or_geom, **kwargs):
         if isinstance(mol_or_geom, gto.MoleBase):
@@ -1635,13 +1654,18 @@ class SCF_Scanner(lib.SinglePointScanner):
         if extrap is not None:
             if not numpy.array_equal(self._last_mol_fp, mol.ao_loc):
                 extrap.hist = []
+            sh_last = getattr(extrap, '_sh', None)
             dm_extrap = extrap.guess(self.get_ovlp(mol), self)
+            if self._orbital_updater is not None:
+                self._orbital_updater.start(self, sh_last, extrap._sih)
             if dm_extrap is not None and not user_dm0:
                 dm0 = dm_extrap
         self.mo_coeff = None  # To avoid last mo_coeff being used by SOSCF
         e_tot = self.kernel(dm0=dm0, **kwargs)
         if extrap is not None and self.converged:
             extrap.push(self.make_rdm1())
+        if self._orbital_updater is not None and self.orbital_update != 2:
+            self._orbital_updater.canonicalize(self)
         self._last_mol_fp = mol.ao_loc
         return e_tot
 
@@ -1756,6 +1780,7 @@ class SCF(lib.StreamObject):
     direct_scf_tol = getattr(__config__, 'scf_hf_SCF_direct_scf_tol', 1e-13)
     conv_check = getattr(__config__, 'scf_hf_SCF_conv_check', True)
     dm_extrapolation = 0  # scanners: number of previous geometries used for the initial density, 0 = last density (scf/dm_extrapolate.py)
+    orbital_update = 0  # scanners: rotate the last orbitals instead of diagonalization (scf/orbital_update.py). 1: canonical orbitals at the end, 2: empty orbitals stay approximate (MD, relaxation)
 
     callback = None
 
@@ -1763,7 +1788,7 @@ class SCF(lib.StreamObject):
         'conv_tol', 'conv_tol_grad', 'conv_tol_cpscf', 'max_cycle', 'init_guess',
         'sap_basis', 'DIIS', 'diis', 'diis_space', 'diis_damp', 'diis_start_cycle',
         'diis_file', 'diis_space_rollback', 'damp', 'level_shift',
-        'direct_scf', 'direct_scf_tol', 'conv_check', 'dm_extrapolation', 'callback',
+        'direct_scf', 'direct_scf_tol', 'conv_check', 'dm_extrapolation', 'orbital_update', 'callback',
         'mol', 'chkfile', 'mo_energy', 'mo_coeff', 'mo_occ',
         'e_tot', 'converged', 'cycles', 'scf_summary', 'opt',
         'disp', 'disp_with_3body',

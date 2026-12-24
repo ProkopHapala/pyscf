@@ -4,7 +4,17 @@ The new overlap matrix is fitted as a combination of previous ones, S ~ sum_k c_
 applied to the Loewdin-orthogonalized densities S_k^1/2 D_k S_k^1/2, followed by McWeeny purification. No constant time step is needed.
 '''
 import numpy as np
+from pyscf import lib
 from pyscf.lib import logger
+
+
+def dot(a, b, *more):
+    '''Threaded matrix product; a or b may be a stack of matrices (spins).'''
+    if a.ndim == 3 or b.ndim == 3:
+        c = np.array([lib.dot(x, y) for x, y in zip(np.broadcast_to(a, b.shape), b)] if b.ndim == 3 else [lib.dot(x, b) for x in a])
+    else:
+        c = lib.dot(a, b)
+    return dot(c, *more) if more else c
 
 
 class DMExtrapolator:
@@ -16,7 +26,7 @@ class DMExtrapolator:
     def guess(self, s, log=None):
         '''Density for overlap s, None without history. Call before every SCF; push() refers to this s.'''
         w, u = np.linalg.eigh(s)
-        self._s, self._sh, self._sih = s, (u * w**.5).dot(u.T), (u * w**-.5).dot(u.T)
+        self._s, self._sh, self._sih, self._wu = s, dot(u * w**.5, u.T), dot(u * w**-.5, u.T), (w, u)
         if self.hist and self.hist[-1][0].shape != s.shape:
             self.hist = []
         if not self.hist:
@@ -29,20 +39,20 @@ class DMExtrapolator:
             c = np.linalg.solve(G + self.reg**2 * np.trace(G) * np.eye(len(A)), A.dot((s - s1).ravel()))
             c = np.append(c, 1 - c.sum())
             p = sum(ck * h[1] for ck, h in zip(c, self.hist))
-            err = np.linalg.norm(p @ p - p)
+            err = np.linalg.norm(dot(p, p) - p)
             if err > self.max_idem_err:  # geometry jump or fractional occupations: extrapolation is meaningless
                 c, p = np.ones(1), p1
             else:
                 for _ in range(2):
-                    p2 = p @ p
-                    p = 3 * p2 - 2 * p2 @ p
+                    p2 = dot(p, p)
+                    p = 3 * p2 - 2 * dot(p2, p)
         self.weights = c
         if log is not None:
             logger.info(log, 'initial density from %d previous geometries, idempotency error %.1e%s', len(c), err, '' if err <= self.max_idem_err else ' too large, using only the last one')
-        return self._sih @ p @ self._sih * (2 if p.ndim == 2 else 1)
+        return dot(self._sih, p, self._sih) * (2 if p.ndim == 2 else 1)
 
     def push(self, dm):
         '''Store the converged density of the geometry last given to guess().'''
         dm = np.asarray(dm)
-        self.hist.append((self._s, self._sh @ dm @ self._sh / (2 if dm.ndim == 2 else 1)))
+        self.hist.append((self._s, dot(self._sh, dm, self._sh) / (2 if dm.ndim == 2 else 1)))
         self.hist = self.hist[-self.nmax:]

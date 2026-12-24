@@ -33,7 +33,7 @@ import pyscf.OpenCL.vv10 as vv10
 import pyscf.OpenCL.xc_grid as xg
 from pyscf import dft, gto
 from pyscf.OpenCL import get_queue
-from pyscf.scf import dm_extrapolate, hf
+from pyscf.scf import dm_extrapolate, hf, orbital_update
 
 ap = argparse.ArgumentParser()
 ap.add_argument('mol'); ap.add_argument('--xc', default='PBE'); ap.add_argument('--basis', default='def2-svp'); ap.add_argument('--grid', type=int, default=2); ap.add_argument('--k', type=int, default=3, help='exchange: 2 density fitting, 3 COSX')
@@ -88,7 +88,7 @@ for owner, name, label in [
         (gp, 'prepare_df_for_scf', 'setup: J (DF) other'), (je.DirectJ, '__init__', 'setup: J pair maps'), (df_k.DFKPlan, '__init__', 'setup: DF-K upload'),
         (cosx.CosxPlan, '__init__', 'setup: COSX pairs'), (cosx._Grid, '__init__', 'setup: COSX boxes, chunks'), (cosx.CosxPlan, 'grid', 'setup: COSX overlap fit'),
         (hf.RHF, 'get_hcore', 'SCF: one-electron integrals'), (hf.SCF, 'get_ovlp', 'SCF: one-electron integrals'), (dm_extrapolate.DMExtrapolator, 'guess', 'SCF: density extrapolation'), (dm_extrapolate.DMExtrapolator, 'push', 'SCF: density extrapolation'),
-        (hf, 'kernel', 'SCF: loop, energy, gradient'), (hf.SCF, 'eig', 'SCF: diagonalization'), (hf.SCF, 'get_fock', 'SCF: Fock, DIIS'), (hf.SCF, 'dump_chk', 'SCF: checkpoint file'),
+        (hf, 'kernel', 'SCF: loop, energy, gradient'), (hf.SCF, 'eig', 'SCF: diagonalization'), (orbital_update.OrbitalUpdate, 'eig', 'SCF: orbital update'), (orbital_update.OrbitalUpdate, 'start', 'SCF: orbital update'), (orbital_update.OrbitalUpdate, 'canonicalize', 'SCF: canonical orbitals'), (hf.SCF, 'get_fock', 'SCF: Fock, DIIS'), (hf.SCF, 'dump_chk', 'SCF: checkpoint file'),
         (dft.rks.RKS, 'get_veff', 'SCF: veff other'), (dft.rks.RKS, 'get_j', 'SCF: J'), (cosx.CosxPlan, 'get_k', 'SCF: K'), (df_k, 'get_k_rsh', 'SCF: K'), (P, 'nr_rks_hermite_onthefly', 'SCF: XC density, matrix'), (two_grid.TwoGridXC, '_get', 'SCF: two-grid XC other'),
         (P, '_xc_after_rho', 'XC functional'), (vv10, 'exc_vxc', 'VV10'),
         (grhf, 'grad_elec', 'force: other'), (dfg, 'get_j_force', 'force: J + nuclei'), (je, 'ao_pair_dists', 'force: J pair densities'), (je, 'aux_dists', 'force: J pair densities'), (P, 'nr_rks_xc_force', 'force: XC'), (dfg, 'get_k_force', 'force: K'), (hf.SCF, 'reset', 'other')]:

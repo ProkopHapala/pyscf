@@ -21,15 +21,28 @@ What follows from it:
 - Work done once per geometry (setup, forces): 1.24 s. One SCF cycle costs 0.4 s on average; the first one of a geometry more, since K of the whole density is computed and not of a small change.
 - GPU time with one cycle, estimated: forces 0.79 + setup 0.07 + SCF 0.28 = 1.15 s. Below 1 s therefore needs a faster K force too.
 
+## Check of the one-cycle step (2026-12-25, before building it)
+
+Prototype `shadow_relax.py:Shadow` (scalar extrapolation from 2 geometries, one Fock build, no second-build force term), PTCDA wB97X/def2-SVP, grid 2, six geometries in a straight line (0.008 Bohr rms per coordinate and step), other programs running (load 7-10):
+
+- one-cycle step 2.42-2.55 s, of it forces 1.02-1.06 s; converged SCF at the same geometries 3.35-4.45 s (4-7 cycles; 6.5 s for the first one).
+- So 1.4-1.8x, not the 2.2-3x estimated above. The rest, 1.4 s, is setup and one Fock build: the first build of a geometry is a full K, much more expensive than the average cycle.
+- Error of the forces 1.5e-3 to 4.7e-3 Ha/Bohr (0.08-0.24 eV/A) at residuals of 0.8-15e-2. Too large for the end of a relaxation (fmax 0.01 eV/A) unless it falls with the step length, as it did for malonaldehyde. Not tested for PTCDA.
+
+**Consequence: work done once per geometry comes first.** New order: K force (5), K of the first build (new, 5b), setup (6), then the one-cycle step (2), then 3 and 4.
+
 ## Steps, by priority
 
 Gains are estimates from the table. With one cycle per geometry the gains of 1, 3 and 4 shrink to a fraction, so the order is checked with the profiler after every step.
 
-1. **Orbital update on the GPU instead of diagonalization.** Matrix products from the last orbitals, as `gpaw/OpenCL/orbital_step.py`. Up to 0.2 s, more with extrapolation and DIIS on the same matrices. Prerequisite of 2. Check: energy and forces equal to those with diagonalization within the SCF threshold, benzene and PTCDA; small gap and open shell must fail loudly or work.
+1. **Orbital update instead of diagonalization: done 2026-12-25**, on the CPU in FP64 (`pyscf/scf/orbital_update.py`, `mf.orbital_update`, on in the box profiles for scanners; tests `tests/test_orbital_update.py`). The occupied-empty block of the Fock matrix is removed by iteration, to 1e-9, so the density is that of a diagonalization (1e-11), not an approximation. No GPU: only products with the occupied orbitals are needed, 0.4 ms each for PTCDA. The overlap matrix is also diagonalized once per geometry instead of twice, and the products of the density extrapolation are threaded.
+   PTCDA PBE, alternating runs in one process, busy machine: orbitals + overlap 239 -> 126 ms per step (117 with `orbital_update = 2`), step 1426 -> 1337 ms, same cycles, max |dF| 1e-6. Benzene: 7.3 -> 6.3 ms.
+   `orbital_update = 1` (default of the profiles) makes the empty orbitals canonical at the end of every geometry; 2 leaves them approximate, enough for MD and relaxation, not for a Hessian or response. Not for ROHF.
 2. **One SCF cycle per geometry** (`Shadow_dynamics.md`, prototype `expamples_prokop/shadow_relax.py`). 4.4 -> 1.5-2 s. Relaxation first, then MD; closed shell first. Check: same relaxed geometry as with converged SCF; energy drift of a short NVE run of benzene.
 3. **wB97X functional on the GPU**, as PBE already. Up to 0.25 s now. Check: energy density and potential against libxc, also at small densities (FP32).
 4. **Coulomb preparation.** Density to primitives and back on the GPU (0.18 s in 7 cycles); pair densities of the forces in C (0.07 s). Check: existing J tests.
 5. **K force.** 0.57 s GPU, on the fine COSX grid. Try a coarser grid, tighter screening, one pass for both operators. Check: force error against the fine grid and density fitting, below 1e-4 Ha/Bohr.
+   5b. **First K of a geometry.** Full density, both grids. To measure: how much is the fine grid; whether it can be skipped or its correction carried from the last geometry.
 6. **Setup.** Plans and buffers reused between geometries, overlap fit and pair maps. Up to 0.2 s.
 
 Not planned: one-electron integrals and libcint calls on the GPU (34 ms).

@@ -8,7 +8,7 @@ timestamp: 2026-12-24
 
 # Shadow dynamics: one SCF step per geometry
 
-Status: **idea and inventory; nothing implemented in PySCF.**
+Status: **works for relaxation as a prototype** (`expamples_prokop/shadow_relax.py`, closed shell): one SCF step per geometry, 2.6-3.3x fewer Fock builds than BFGS with converged SCF. MD not tested. Not in the library.
 
 ## Idea
 
@@ -31,13 +31,50 @@ Ordinary forces at an unconverged density make the total energy drift.
 | GPAW LCAO | `~/git/gpaw/prokop_tests/shadow_md.py`; task `~/git/gpaw/doc_prokop/Task_lcao_gpu_next_steps.md`, step 4 | CPU prototype, **no speedup yet**: carrying S^1/2 D S^1/2 follows the converged MD of H2O to 0.04 meV over 9 fs. Needs 2 SCF steps per MD step, so at most 1.5-2x |
 | PySCF (here) | `pyscf/scf/dm_extrapolate.py`: density extrapolated from 6 geometries, then a normal SCF | 3.6-4.5 cycles per MD step; not a shadow method |
 
-The gains above are for **MD**. For relaxation nothing was measured; the GPAW task expects it to help "only partly": optimizer steps are neither small nor uniform in time.
+The gains above are for **MD**. It works for relaxation as well, see "Relaxation" below: FIRE is damped dynamics and uses only forces, energy need not be conserved, and the shadow error vanishes when the atoms come to rest.
 
 Lessons to reuse:
 - Failures show up after 100-1500 steps. Watch the residual D_out - P, not only the energy.
 - A plain "one mixing step, then ordinary forces" ("bold") drifts by +24 to +54 meV/atom/ps: not usable for MD.
 - A scalar K becomes unstable when the density response is large (849 Si atoms); then K must approximate the inverse Jacobian.
 - A gap and integer occupations are needed.
+
+## Relaxation (measured 2026-12-24)
+
+Malonaldehyde from the start geometry `malonaldehyde_stateA.mol` to fmax 0.01 eV/A, grid 3, 4 threads. All runs were checked with a converged SCF at the end: same energy to 2 uHa, max |F| 0.005-0.010 eV/A.
+
+| | geometries | Fock builds | time |
+|---|---|---|---|
+| PBE/SVP, BFGS, converged SCF | 21 | 120 | 3.2 s |
+| PBE/SVP, BFGS, shadow | 23 | 42 | 3.0 s |
+| PBE/SVP, FIRE, converged SCF | 56 | 248 | 7.4 s |
+| PBE/SVP, FIRE, shadow (strictly 1 build per geometry after the first) | 65 | 75 | 7.7 s |
+| PBE0/TZVP, BFGS, converged SCF | 20 | 99 | 12.5 s |
+| PBE0/TZVP, BFGS, shadow | 19 | 33 | 9.4 s |
+| wB97M-V/TZVP, BFGS, converged SCF, coarse XC grid | 18 | 84 | 17.8 s |
+| wB97M-V/TZVP, BFGS, shadow, fine XC grid only | 19 | 32 | 16.2 s |
+
+Single runs, +-20 % (the wB97M-V one took 22 s in an earlier version). About 10 of the shadow builds are the first SCF. BFGS runs repeat the SCF step while max |D_out - D_in| > 0.03.
+**Fock builds fall 3x, time only 1.0-1.3x: setup and forces dominate.** BFGS needs 3x fewer geometries than FIRE here; it uses only forces too (its Hessian is a guess improved from forces).
+
+What decided it:
+- **Kernel.** Simple mixing of 0.5-0.6 diverges for this molecule even at a fixed geometry; 0.4 shrinks the residual 1.5x per step, the kernel 2-3x. It is a multisecant inverse Jacobian from the (D_in, D_out - D_in) pairs of the first SCF, in the Loewdin basis, kept for the whole run. It costs no Fock builds.
+- **Project the carried density onto nocc orbitals.** Otherwise GPU exchange rejects it or needs all orbitals instead of the occupied ones.
+- Predict from 1-2 previous densities, not 6: weights up to 130 amplify the errors of unconverged densities.
+- First SCF with Fock DIIS (CDIIS). DIIS of the density did not converge for PBE.
+
+## Why forces cost more than in DFTB or GPAW
+
+Benzene/def2-SVP, grid 2, one force, ms: PBE 53 (Coulomb + nuclei 34, XC 16); PBE0 79 (33, XC 10, exchange 23); wB97M-V 173 (35, XC 98, exchange 27).
+
+- DFTB: two-center tables and a minimal basis, no grid, no three-center integrals. Times in the DFTB reports are per molecule in batches of 100-500.
+- GPAW LCAO: local potentials on a uniform grid and two-center splines; no exchange (PBE). Forces there were not timed for this comparison.
+- Here: Gaussian three-center derivative integrals for J and K, and second derivatives of the AOs on an atom-centered grid for XC.
+
+Avoidable part:
+1. **The XC force computes density, functional and VV10 again**, although the SCF has just done it for the same density: 67 of the 98 ms for wB97M-V. Reuse the weighted potential of the last SCF cycle.
+2. Coulomb force: about half of the 34 ms is preparation in Python (pair distributions, Schwarz bounds, buffers), not integrals.
+3. Setup before the first cycle: grids, buffers, kernel objects are rebuilt for every geometry.
 
 ## Expected gain in PySCF
 
@@ -67,6 +104,6 @@ With P = S^1/2 D S^1/2 (Loewdin) held fixed and D_in = S^-1/2 P S^-1/2:
 2. NVE of H2O and benzene against converged MD. Accept: drift not above 3x that of the reference, residual flat. ~1 ps is needed; ask the user before that run.
 3. Go / no-go: measure the split above for a molecule of 3-7 rings (ask first). Continue only if the bound is above 1.5x.
 4. GPU path in the scanner: `mf.nuc_grad_method().as_scanner()`, opt-in.
-5. Relaxation, separately and simpler: loose SCF while forces are large (`conv_tol_grad` tied to the current max force), tight at the end; compare total time and final geometry. Shadow forces may allow an even looser SCF, because their error is second order.
+5. Relaxation: done as a prototype. To do: open shells, larger molecules (ask first), move into the library as an ASE calculator or scanner.
 
 Not usable for: single energies, small gaps, fractional occupations, degenerate radicals.

@@ -54,8 +54,8 @@ PBE: 32 geometries, 5.7 SCF cycles on average (12 at the start, 4 at the end), S
 
 1. ~~GPU option in the barrier script~~ **done**: `symmetric_barrier.py --gpu` in SPAMMM/ERC2026, results below. Next: the other scripts there, if needed (closed shell only so far).
 2. **Fewer SCF cycles**: 12 for malonaldehyde, 15-21 for the ribbons. Better first density, looser SCF during the first steps of a relaxation.
-3. **Shadow dynamics**, one SCF step per MD step: up to 1.5-1.9x (estimate) for MD of large hybrids, at most 1.1-1.5x for benzene. Inventory and plan: `../tasks/Shadow_dynamics.md`.
-4. Setup and forces, now the larger part of an MD step of a small molecule: reuse grids and buffers between geometries, nuclear attraction forces on the GPU for open shells (up to 0.8 s of 3.6 s for 7 rings), fine grid XC force.
+3. **Shadow dynamics**, one SCF step per geometry: prototype works for relaxation (3x fewer Fock builds, 1.0-1.3x in time for malonaldehyde). MD not tested. See `../tasks/Shadow_dynamics.md`.
+4. **Forces and setup, now the larger part** of a relaxation or MD step of a small molecule. First: reuse the XC potential of the last SCF cycle in the force (67 of 173 ms for wB97M-V, benzene). Then the Python preparation of the Coulomb force, grids and buffers between geometries, nuclear attraction forces on the GPU for open shells.
 5. Several geometries at once on the GPU (scans, finite differences). Measure GPU utilization first.
 6. AFM: connect `GTOGridProjector` to the spammm code (`../tasks/Accelerate_pySCF_SCF_setup_and_GTO_grid.md`).
 

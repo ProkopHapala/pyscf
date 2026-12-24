@@ -1427,8 +1427,8 @@ for eps in [3.816, 4.020, 4.338, 4.871, 5.3, 5.8, 6.3, 9.0]:
 SGX_RAD_GRIDS = numpy.array(SGX_RAD_GRIDS)
 
 
-def get_gridss(mol, level=1, gthrd=1e-10, use_opt_grids=False):
-    Ktime = (logger.process_clock(), logger.perf_counter())
+def init_gridss(mol, level=1, use_opt_grids=False):
+    '''Grids object of get_gridss, not built yet.'''
     grids = gen_grid.Grids(mol)
     grids.level = level
     if use_opt_grids:
@@ -1443,6 +1443,12 @@ def get_gridss(mol, level=1, gthrd=1e-10, use_opt_grids=False):
                 period = (chg > tab).sum()
                 grids.atom_grid[symb] = (SGX_RAD_GRIDS[level, period],
                                          LEBEDEV_ORDER[SGX_ANG_MAPPING[level, 3]])
+    return grids
+
+
+def get_gridss(mol, level=1, gthrd=1e-10, use_opt_grids=False):
+    Ktime = (logger.process_clock(), logger.perf_counter())
+    grids = init_gridss(mol, level, use_opt_grids)
     grids.build(with_non0tab=True)
 
     if gthrd > 0:

@@ -25,7 +25,7 @@ fi
 gcc -shared -fPIC -O3 -fopenmp -std=c99 \
     -I"$INC" \
     "${TILE_FLAG[@]}" \
-    "$SRC_DIR/small_grid.c" "$SRC_DIR/stream_grid.c" -o "$OUT" \
+    "$SRC_DIR/small_grid.c" "$SRC_DIR/stream_grid.c" "$SRC_DIR/box_plan.c" -o "$OUT" \
     -L"$LIBDIR" -lnp_helper -Wl,-rpath,"$LIBDIR" -lgomp \
     "${BLAS_EXTRA[@]}"
-echo "built $OUT (small_grid.c + stream_grid.c)"
+echo "built $OUT (small_grid.c + stream_grid.c + box_plan.c)"

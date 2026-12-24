@@ -9,7 +9,10 @@ Additive high-throughput GPU XC path:
 - 64x64x16 4x4 register-tiled GEMM for both rho and vmat (zero atomics, zero 500MB radial buffers)
 - Sparse CSR c2s transform (1-3 nnz/row for l<=3) replacing 4 dense O(N^3) GEMMs
 """
+import ctypes
 import os
+from functools import lru_cache
+
 import numpy as np
 
 from .grid_screen import shell_rcut_bohr
@@ -21,6 +24,7 @@ _box_krn_cache = {}
 ANG_OFFSETS = (0, 1, 4, 10, 20)
 SP_CART_FACTOR = {0: 0.282094791773878143, 1: 0.488602511902919921}
 LOG2E = 1.0 / np.log(2.0)
+RCUT_LKO, MC_LKO = 5., 12  # as in lib/dft/grid_basis.c
 
 
 def get_box_gemm_prg(ctx=None, gto_fast_exp=True, phi_cache=False, mgga=False):
@@ -194,42 +198,39 @@ def build_species_gto(mol, eps=1e-7, margin_bohr=0.5):
     }
 
 
+@lru_cache(None)
+def _lib():
+    from pyscf import lib
+    return lib.load_library('libsmalldft')  # lib/smalldft/box_plan.c
+
+
+def _p(a):
+    return a.ctypes.data_as(ctypes.c_void_p)
+
+
 def build_box_ao_mask_64(coords, sh_pos, sh_rcut, sh_cart_owner):
-    """Vectorized per-shell sphere-AABB screening for 64-pt grid boxes.
+    """Active AOs of every box of 64 points: the cutoff sphere of the shell touches the bounding box of the points.
 
     Returns:
       ao_active_64: (n_gtile64, ncart) bool
       box_ao_off:   (n_gtile64 + 1,) int32
       box_ao_list:  (nnz,) int32
     """
-    coords = np.asarray(coords, dtype=np.float64)
-    ngrids = coords.shape[0]
-    n_box = (ngrids + 63) // 64
-    pad = n_box * 64 - ngrids
-    if pad:
-        coords_p = np.vstack([coords, np.repeat(coords[-1:], pad, axis=0)])
-    else:
-        coords_p = coords
-    tiles = coords_p.reshape(n_box, 64, 3)
-    bmin = tiles.min(axis=1)
-    bmax = tiles.max(axis=1)
-
-    c = sh_pos[None, :, :]
-    closest = np.minimum(np.maximum(c, bmin[:, None, :]), bmax[:, None, :])
-    d2 = ((c - closest) ** 2).sum(axis=-1)
-    sh_active = d2 < (sh_rcut[None, :] ** 2)
-    ao_active_64 = sh_active[:, sh_cart_owner]
-
-    counts = ao_active_64.sum(axis=1).astype(np.int32)
-    box_ao_off = np.zeros(n_box + 1, dtype=np.int32)
-    np.cumsum(counts, out=box_ao_off[1:])
-    box_ao_list = np.where(ao_active_64)[1].astype(np.int32)
-    return ao_active_64, box_ao_off, box_ao_list
+    X, R, rc = (np.ascontiguousarray(a, dtype=np.float64) for a in (coords, sh_pos, sh_rcut))
+    own = np.ascontiguousarray(sh_cart_owner, dtype=np.int32)
+    assert X.shape[1] == R.shape[1] == 3
+    n_box = (len(X) + 63) // 64
+    act, off = np.empty((n_box, own.size), dtype=bool), np.empty(n_box + 1, dtype=np.int32)
+    _lib().BOX_ao_mask(_p(X), len(X), _p(R), _p(rc), len(rc), _p(own), own.size, _p(act), _p(off))
+    lst = np.empty(off[-1], dtype=np.int32)
+    _lib().BOX_ao_list(_p(act), n_box, own.size, _p(off), _p(lst))
+    return act, off, lst
 
 
-def build_vmat_superbox_plan(ao_active_64, ngrids, nsplit, tile_ao=64, sort_by_activity=True):
+def build_vmat_superbox_plan(ao_active_64, ngrids, nsplit, tile_ao=64):
     """Build activity-sorted super-box active AO CSR, 64-pt micro-tile bitmask, and flat tasks.
 
+    High-activity valence AOs and low-activity core AOs get into separate blocks of tile_ao AOs.
     g_per_split is rounded up to a multiple of 64 so every super-box aligns cleanly with
     64-pt micro-tiles in `gtile_blk_mask`.
 
@@ -241,59 +242,29 @@ def build_vmat_superbox_plan(ao_active_64, ngrids, nsplit, tile_ao=64, sort_by_a
       g_per_split:    int (multiple of 64)
       actual_nsplit:  int
     """
-    n64 = ao_active_64.shape[0]
-    nsplit = min(max(1, int(nsplit)), max(1, n64))
-    gt_per_split = (n64 + nsplit - 1) // nsplit
-    g_per_split = gt_per_split * 64
-    actual_nsplit = (ngrids + g_per_split - 1) // g_per_split
+    n64, nao = ao_active_64.shape
+    ns = min(max(1, int(nsplit)), max(1, n64))
+    nper = (n64 + ns - 1) // ns
+    ns, nb = (ngrids + nper * 64 - 1) // (nper * 64), min(32, (nao + tile_ao - 1) // tile_ao)
+    off, lst, mask, tasks = np.empty(ns + 1, dtype=np.int32), np.empty(ns * nao, dtype=np.int32), np.zeros(n64, dtype=np.uint32), np.empty((ns * nb * (nb + 1) // 2, 4), dtype=np.int32)
+    nt = _lib().BOX_vmat_plan(_p(np.ascontiguousarray(ao_active_64, dtype=bool)), n64, nao, nper, ns, tile_ao, _p(off), _p(lst), _p(mask), _p(tasks))
+    if nt < 0:
+        raise NotImplementedError('gtile_blk_mask supports <=32 AO blocks (<=2048 active AOs)')
+    return off, lst[:max(off[-1], 1)] if off[-1] else np.zeros(1, dtype=np.int32), mask, tasks[:nt].copy() if nt else np.array([[0, 0, 0, -1]], dtype=np.int32), nper * 64, ns
 
-    sbox_ao_off = np.zeros(actual_nsplit + 1, dtype=np.int32)
-    sbox_lists = []
-    gtile_blk_mask = np.zeros(n64, dtype=np.uint32)
-    tasks = []
 
-    for s in range(actual_nsplit):
-        gt0 = s * gt_per_split
-        gt1 = min(n64, gt0 + gt_per_split)
-        sub = ao_active_64[gt0:gt1]
-        act_aos = np.flatnonzero(sub.any(axis=0)).astype(np.int32)
-        n_act = int(act_aos.size)
-        if n_act == 0:
-            sbox_ao_off[s + 1] = sbox_ao_off[s]
-            continue
-        if sort_by_activity:
-            # Group high-activity valence AOs and low-activity core AOs into separate 64-AO blocks
-            cnt = sub[:, act_aos].sum(axis=0)
-            act_aos = act_aos[np.argsort(-cnt, kind='stable')]
-        sbox_lists.append(act_aos)
-        sbox_ao_off[s + 1] = sbox_ao_off[s] + n_act
-
-        nb = (n_act + tile_ao - 1) // tile_ao
-        if nb > 32:
-            raise NotImplementedError(f'gtile_blk_mask supports <=32 AO blocks (<=2048 active AOs), got nb={nb}')
-        masks_s = np.zeros(gt1 - gt0, dtype=np.uint32)
-        for b in range(nb):
-            blk_aos = act_aos[b * tile_ao:(b + 1) * tile_ao]
-            has_any = sub[:, blk_aos].any(axis=1)
-            masks_s |= has_any.astype(np.uint32) << np.uint32(b)
-        gtile_blk_mask[gt0:gt1] = masks_s
-
-        for ib in range(nb):
-            for jb in range(ib, nb):  # upper blocks only: kernel folds (jb, ib) into (ib, jb); caller adds the transpose
-                req_u = np.uint32((1 << ib) | (1 << jb))
-                # Skip task completely if no micro-tile in this super-box has both ib & jb active
-                if not np.any((masks_s & req_u) == req_u):
-                    continue
-                req_i = int(np.array([req_u], dtype=np.uint32).view(np.int32)[0])
-                tasks.append((s, ib * tile_ao, jb * tile_ao, req_i))
-
-    sbox_ao_list = (np.concatenate(sbox_lists).astype(np.int32)
-                    if sbox_lists else np.zeros(1, dtype=np.int32))
-    if not tasks:
-        tasks_arr = np.array([[0, 0, 0, -1]], dtype=np.int32)
-    else:
-        tasks_arr = np.ascontiguousarray(tasks, dtype=np.int32)
-    return sbox_ao_off, sbox_ao_list, gtile_blk_mask, tasks_arr, g_per_split, actual_nsplit
+def group_sort(mol, coords):
+    """Same as gen_grid.arg_group_grids."""
+    from pyscf.dft import gen_grid
+    R = mol.atom_coords()
+    lo, hi = R.min(axis=0) - gen_grid.GROUP_BOUNDARY_PENALTY, R.max(axis=0) + gen_grid.GROUP_BOUNDARY_PENALTY
+    nb = ((hi - lo) * (1. / gen_grid.GROUP_BOX_SIZE)).round().astype(np.int32)
+    if np.prod(nb + 2.) > 2**26:  # huge, mostly empty box
+        return gen_grid.arg_group_grids(mol, coords)
+    X, inv, idx = np.ascontiguousarray(coords, dtype=np.float64), 1. / ((hi - lo) / nb), np.empty(len(coords), dtype=np.int64)
+    if _lib().BOX_group_sort(_p(X), len(X), _p(lo), _p(inv), _p(nb), _p(idx)):
+        raise MemoryError
+    return idx
 
 
 def split_coords4(xyz):
@@ -327,7 +298,7 @@ def build_c2s_csr(c2s, tol=1e-12):
 def can_build_grids_gpu(grids):
     '''True if build_grids_gpu reproduces grids.build() for this Grids setup.'''
     from pyscf.dft import gen_grid, radi
-    return (type(grids) is gen_grid.Grids and grids.becke_scheme is gen_grid.original_becke and grids.mol.natm <= 240
+    return (type(grids) is gen_grid.Grids and grids.becke_scheme in (gen_grid.original_becke, gen_grid.becke_lko) and grids.mol.natm <= 240
             and grids.radii_adjust in (None, radi.treutler_atomic_radii_adjust, radi.becke_atomic_radii_adjust))
 
 
@@ -336,7 +307,7 @@ def build_grids_gpu(grids, mol=None, with_non0tab=False, sort_grids=True, ctx=No
 
     Matches Grids.build() layout (coords, weights, atm_idx, quadrature_weights,
     spatial arg_group_grids sort, alignment padding, optional non0tab).
-    Supports original_becke with treutler_atomic_radii_adjust, becke_atomic_radii_adjust, or None.
+    Supports original_becke and becke_lko with treutler_atomic_radii_adjust, becke_atomic_radii_adjust, or None.
     """
     import pyopencl as cl
     from pyscf.dft import gen_grid, radi
@@ -344,8 +315,8 @@ def build_grids_gpu(grids, mol=None, with_non0tab=False, sort_grids=True, ctx=No
 
     if mol is None:
         mol = grids.mol
-    if grids.becke_scheme is not gen_grid.original_becke:
-        raise NotImplementedError('build_grids_gpu only supports original_becke')
+    if grids.becke_scheme not in (gen_grid.original_becke, gen_grid.becke_lko):
+        raise NotImplementedError('build_grids_gpu only supports original_becke and becke_lko')
     if grids.radii_adjust not in (None, radi.treutler_atomic_radii_adjust, radi.becke_atomic_radii_adjust):
         raise NotImplementedError(f'build_grids_gpu does not support radii_adjust={grids.radii_adjust}')
 
@@ -382,6 +353,8 @@ def build_grids_gpu(grids, mol=None, with_non0tab=False, sort_grids=True, ctx=No
 
     diff = atm_coords[:, None, :] - atm_coords[None, :, :]
     dist = np.linalg.norm(diff, axis=-1)
+    if grids.becke_scheme is gen_grid.becke_lko:  # same switching function, distance saturates at RCUT_LKO (VXCgen_grid_lko)
+        dist = RCUT_LKO * (1 - np.exp(-sum((dist / RCUT_LKO)**m / m for m in range(1, MC_LKO + 1))))
     with np.errstate(divide='ignore'):
         inv_dist = np.where(dist > 0.0, 1.0 / dist, 0.0).astype(np.float32)
 
@@ -423,7 +396,7 @@ def build_grids_gpu(grids, mol=None, with_non0tab=False, sort_grids=True, ctx=No
     grids.quadrature_weights = vol64
 
     if sort_grids:
-        idx = gen_grid.arg_group_grids(mol, grids.coords)
+        idx = group_sort(mol, grids.coords)
         grids._select_grids(idx)
 
     grids._add_padding()

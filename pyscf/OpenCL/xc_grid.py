@@ -1470,7 +1470,7 @@ class XCGridPlan:
             max_vmat_splits = max(16, (256 * 1024 * 1024) // max(ncart * ncart * 4, 1))
             eff_vmat_splits = min(vmat_grid_splits, max_vmat_splits)
             sbox_ao_off, sbox_ao_list, gtile_blk_mask, vmat_tasks, box_g_per_split, box_vmat_splits = build_vmat_superbox_plan(
-                ao_act64, ngrids, eff_vmat_splits, tile_ao=64, sort_by_activity=True)
+                ao_act64, ngrids, eff_vmat_splits, tile_ao=64)
             n_vmat_tasks = int(vmat_tasks.shape[0])
             box_bufs.update({
                 'buf_cart_meta': cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, cart_meta.nbytes, cart_meta),

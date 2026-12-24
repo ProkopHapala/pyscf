@@ -21,7 +21,7 @@ import pyopencl as cl
 
 from pyscf import lib
 from . import get_ctx, get_queue
-from .box_gemm import build_box_ao_mask_64, build_species_gto, split_coords4
+from .box_gemm import build_box_ao_mask_64, build_grids_gpu, build_species_gto, can_build_grids_gpu, split_coords4
 from .df_k import TILE_K
 from .j_engine import T_MAX, T_STEP, boys_table, cart_list
 from .k_force import contracted_shells
@@ -33,6 +33,7 @@ SWITCH = 2e-3        # max |dD| between cycles below which the fine grid correct
 IDEM = 1e-3          # max |DSD - D| of a first density that is good enough for the correction
 CUT = 1e-8           # skip shell pairs that contribute less than this to G
 PAIR_CUT = 1e-10     # drop primitive pairs with a smaller integral bound
+W_CUT = 1e-10        # drop grid points with a smaller weight
 AO_EPS = 1e-6        # AO cutoff of the active lists
 CHUNK_BYTES = 2**27  # size of the F and G buffers; more points are done in several chunks
 PHI_BYTES = 2**28    # AO values are kept on the card up to this size
@@ -163,10 +164,11 @@ class _Chunk:
 class _Grid:
     '''Points, active AOs and overlap fit P of one grid level.'''
     def __init__(self, plan, level):
-        from pyscf.sgx.sgx_jk import get_gridss
+        from pyscf.sgx.sgx_jk import init_gridss
         mol, ro = plan.mol, plan.ro
-        g = get_gridss(mol, level, 1e-10, True)
-        k = g.weights != 0
+        g = init_gridss(mol, level, True)
+        g = build_grids_gpu(g) if can_build_grids_gpu(g) else g.build()
+        k = abs(g.weights) > W_CUT
         X, w = g.coords[k], g.weights[k]
         pad = -len(w) % SB
         X, w = np.vstack([X, np.repeat(X[-1:], pad, axis=0)]), np.append(w, np.zeros(pad))

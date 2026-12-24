@@ -103,3 +103,26 @@ def test_no_silent_fallback():
     dm[0, 1] += .1
     with pytest.raises(NotImplementedError):
         mf.with_df._k_plan.get_k(dm)
+
+
+@pytest.mark.parametrize('xc,charge', (('WB97X', 0), ('PBE0', 1)))
+def test_carried_correction(xc, charge, monkeypatch):
+    '''Medium grid + correction of a previous geometry: close to the final grid, and not used after a large step or for another molecule.'''
+    mol = _mol(BENZENE if xc == 'WB97X' else H2O, 'def2-svp', charge)
+    scan = [_mf(mol, xc) for _ in range(2)]
+    scan[0].with_df.cosx_carry = .1
+    levels, f = [], cosx.CosxPlan.grid
+    monkeypatch.setattr(cosx.CosxPlan, 'grid', lambda self, l: (levels.append(l), f(self, l))[1])
+    scan = [mf.nuc_grad_method().as_scanner() for mf in scan]
+    v = np.random.default_rng(1).normal(size=(mol.natm, 3))
+    v /= np.linalg.norm(v, axis=1).max()
+    for step, fine in ((0, True), (.05, False), (.09, False), (.3, True), (.35, False)):
+        m = mol.set_geom_(mol.atom_coords() + step * v, unit='Bohr', inplace=False)
+        levels.clear()
+        e, g = scan[0](m)
+        assert (2 in levels) == fine and 1 in levels
+        e0, g0 = scan[1](m)
+        assert abs(e - e0) < 1e-5 and abs(g - g0).max() < 5e-5
+    levels.clear()
+    scan[0](_mol(H2O, 'def2-tzvp', charge))
+    assert 2 in levels

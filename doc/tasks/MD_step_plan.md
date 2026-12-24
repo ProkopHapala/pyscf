@@ -29,7 +29,7 @@ Prototype `shadow_relax.py:Shadow` (scalar extrapolation from 2 geometries, one 
 - So 1.4-1.8x, not the 2.2-3x estimated above. The rest, 1.4 s, is setup and one Fock build: the first build of a geometry is a full K, much more expensive than the average cycle.
 - Error of the forces 1.5e-3 to 4.7e-3 Ha/Bohr (0.08-0.24 eV/A) at residuals of 0.8-15e-2. Too large for the end of a relaxation (fmax 0.01 eV/A) unless it falls with the step length, as it did for malonaldehyde. Not tested for PTCDA.
 
-**Consequence: work done once per geometry comes first.** New order: K force (5), K of the first build (new, 5b), setup (6), then the one-cycle step (2), then 3 and 4.
+**Consequence: work done once per geometry comes first.** New order: K force and K of the first build (5), setup (6), then the one-cycle step (2), then 3 and 4.
 
 ## Steps, by priority
 
@@ -41,8 +41,21 @@ Gains are estimates from the table. With one cycle per geometry the gains of 1, 
 2. **One SCF cycle per geometry** (`Shadow_dynamics.md`, prototype `expamples_prokop/shadow_relax.py`). 4.4 -> 1.5-2 s. Relaxation first, then MD; closed shell first. Check: same relaxed geometry as with converged SCF; energy drift of a short NVE run of benzene.
 3. **wB97X functional on the GPU**, as PBE already. Up to 0.25 s now. Check: energy density and potential against libxc, also at small densities (FP32).
 4. **Coulomb preparation.** Density to primitives and back on the GPU (0.18 s in 7 cycles); pair densities of the forces in C (0.07 s). Check: existing J tests.
-5. **K force.** 0.57 s GPU, on the fine COSX grid. Try a coarser grid, tighter screening, one pass for both operators. Check: force error against the fine grid and density fitting, below 1e-4 Ha/Bohr.
-   5b. **First K of a geometry.** Full density, both grids. To measure: how much is the fine grid; whether it can be skipped or its correction carried from the last geometry.
+5. **K force and first K of a geometry: done 2026-12-25 as an option**, `mf.with_df.cosx_carry = 0.1` (Bohr, set before `apply_gpu_profile`; off by default). K and its force are computed on the medium grid (level 1, 52k points for PTCDA instead of 115k), and the difference to the final grid is taken from an earlier geometry while no atom has moved more than `cosx_carry` since. After that both grids are computed once. Tests `tests/test_cosx_gpu.py:test_carried_correction`.
+   Measured for PTCDA wB97X/def2-SVP, reference: final grid of the same geometry.
+
+   | grid | force, ms | max / rms error of the force, Ha/Bohr | K, ms | max error of K |
+   |---|---|---|---|---|
+   | final (2) | 575 | - | 481-534 | - |
+   | medium (1) | 310 | 2.1e-4 / 6e-5 | 263 | 5.8e-5 |
+   | medium + correction, atoms moved 0.026 Bohr | 310 | 3e-5 / 6e-6 | 263 | 3.0e-5 |
+   | medium + correction, 0.10 Bohr | 310 | 9e-5 / 1.8e-5 | 263 | 3.2e-5 |
+   | coarse (0) + correction, 0.10 Bohr | 240 | 2.1e-4 / 5e-5 | 164 | 1.3e-4 |
+
+   (Medium-grid force at the 1e-7 threshold interpolated from 342 ms at 1e-8 and 284 ms at 1e-6.)
+   One-cycle step: 2.6-2.8 s -> **1.86 s**, 3.3 s in a step that renews the correction; energy within 2e-5 Ha, forces within 6e-5 (rms 8e-6). Good for relaxation, where the atoms soon move little. For MD the energy may jump by up to ~2e-5 Ha when the correction is renewed: **NVE drift not tested**.
+   Without the option: K of later cycles is K_final(D0) + K_coarse(D - D0), which saves the coarse K of the first density and lowers the FP32 noise (benzene, median |g| of a stalled SCF 3e-6 -> 7e-7). Computing only the change is hardly cheaper (PTCDA 150 -> 120 ms, with the threshold needed for convergence ~140): few integrals can be skipped in a molecule of this size.
+   Force threshold 1e-8 -> 1e-7: 630 -> 575 ms, same error.
 6. **Setup.** Plans and buffers reused between geometries, overlap fit and pair maps. Up to 0.2 s.
 
 Not planned: one-electron integrals and libcint calls on the GPU (34 ms).

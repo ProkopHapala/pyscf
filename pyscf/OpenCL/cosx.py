@@ -29,9 +29,12 @@ from .k_force import contracted_shells
 SB = 512             # points per superbox
 KSUM = 64            # points of K summed in plain FP32, then compensated (Kahan) up to SB
 LEVELS = (0, 2)      # sgx grid levels: coarse, fine
-SWITCH = 2e-3        # max |dD| between cycles below which the fine grid correction is computed; computed again if D moves by 5 times that
-IDEM = 1e-3          # max |DSD - D| of a first density that is good enough for the correction
+MEDIUM = 1           # level used with a correction from a previous geometry (with_df.cosx_carry)
+SWITCH = 2e-3        # max |dD| between cycles below which K is computed on the final grid; computed again if D moves by 5 times that
+IDEM = 1e-3          # max |DSD - D| of a first density that is good enough for the final grid
 CUT = 1e-8           # skip shell pairs that contribute less than this to G
+CUT_FORCE = 1e-7     # the same for the forces
+CUT_CHANGE = .1      # factor of CUT for a change of the density; with 1 the SCF stalls at |g| = 2e-5 on the final grid
 PAIR_CUT = 1e-10     # drop primitive pairs with a smaller integral bound
 W_CUT = 1e-10        # drop grid points with a smaller weight
 AO_EPS = 1e-6        # AO cutoff of the active lists
@@ -204,7 +207,7 @@ class CosxPlan:
         self.bao = ro(np.stack(split_coords4(mol.atom_coords()), axis=1)), *(ro(self.gto[k]) for k in ('sp_gto_range', 'sp_gto_prim', 'cart_meta'))
         self.bshell = ro(np.array([(s[2], (s[1]+1)*(s[1]+2)//2) for s in self.sh], dtype=np.int32))
         self.cls = [(k, len(v[2]), *(ro(x) for x in v), ro(boys_table(sum(k) + 5).astype(np.float32))) for k, v in shell_pairs(mol, self.sh).items()]
-        self.grids, self.bufs, self.last, self.dK, self.events = {}, {}, None, None, None
+        self.grids, self.bufs, self.last, self.ref, self.events, self.carry = {}, {}, None, None, None, None
 
     def _kernels(self, ns):
         return _program(self.ctx, tuple(c[0] for c in self.cls), self.nop, ns)
@@ -248,14 +251,14 @@ class CosxPlan:
             g.phi[chunk.s0] = fill(cl.Buffer(self.ctx, cl.mem_flags.READ_WRITE, 4 * SB * chunk.nact))
         return g.phi[chunk.s0]
 
-    def _products(self, g, W, force=False):
+    def _products(self, g, W, force=False, cut=1):
         '''sum_g phi_m(g) G_n(g) in spherical AOs. W (nset,nao,nao) = P D: G = integrals times F = w phi W, result (nset,nao,nao);
         W = 'dense': G = w phi, result (nao,nao).   force: also f[m] = sum_s,n W_mn sum_g grad phi_m(g) G_n(g), (3,nao).'''
         q, i32, nc, dense = self.queue, np.int32, self.nc, isinstance(W, str)
         ns = 1 if dense else len(W)
         k, N, T = self._kernels(ns), ns * nc, self.T
         TX, TY, RTX, RTY, TK = TILE_K
-        WT, L = TX * RTX, TX * TY
+        WT, L, cut = TX * RTX, TX * TY, np.float32(self.cut * (CUT_FORCE / CUT if force else cut))
         loc = cl.LocalMemory(4 * WT * TK), cl.LocalMemory(4 * WT * TK)
         nt, ngmax = -(-N // WT), max(c.ng for c in g.chunks)
         bG, bKp, bK = self._buf('G', 4 * N * ngmax), self._buf('Kpart', 4 * N * max(c.nact for c in g.chunks)), self._buf('K', 8 * N * nc)
@@ -275,7 +278,7 @@ class CosxPlan:
                 self._run('F', k['cosx_f'], (c.ng // WT * nt * L,), (L,), bW, phi, g.w, g.off, g.list, bF, s0, ng, i32(nc), i32(N), *loc)
                 self._run('Fmax', k['cosx_fmax'], (len(self.sh), c.ng // 64), None, bF, self.bshell, bFm, ng, i32(nc))
                 for (la, lb), n, pr, AB, idx, qb, boys in self.cls:
-                    self._run('integrals', k[f'cosx_{la}{lb}'], (c.ng,), (64,), g.gr, pr, AB, idx, qb, bFm, bF, bG, boys, ng, i32(c.ng // 64), i32(nc), i32(c.s0 * SB), i32(0), i32(n), np.float32(self.cut), *self.f)
+                    self._run('integrals', k[f'cosx_{la}{lb}'], (c.ng,), (64,), g.gr, pr, AB, idx, qb, bFm, bF, bG, boys, ng, i32(c.ng // 64), i32(nc), i32(c.s0 * SB), i32(0), i32(n), cut, *self.f)
             self._run('K', k['cosx_k'], (c.ntask * nt * L,), (L,), phi, bG, g.off, c.task, bKp, s0, ng, i32(N), *loc)
             self._run('Kadd', k['cosx_add'], (N, nc), None, bKp, c.row_off, c.rows, bK, i32(N))
             if force:
@@ -306,8 +309,8 @@ class CosxPlan:
             self._add_grad(g, c, bF, fc)
         return fc
 
-    def _build(self, dms, g):
-        K = np.array([g.P.T @ k for k in self._products(g, g.P @ dms)])
+    def _build(self, dms, g, cut=1):
+        K = np.array([g.P.T @ k for k in self._products(g, g.P @ dms, cut=cut)])
         return (K + K.transpose(0, 2, 1)) / 2
 
     def get_k(self, dm):
@@ -323,27 +326,53 @@ class CosxPlan:
             raise NotImplementedError('COSX: density matrix is not symmetric')
         if len(dms) > 2:
             return np.concatenate([self._build(dms[i:i+2], self.grid(self.levels[-1])) for i in range(0, len(dms), 2)]).reshape(np.shape(dm))
-        coarse, fine = self.grid(self.levels[0]), self.levels[-1]
+        # K(D) = K_final(D0) + K_coarse(D - D0): K is linear; saves the coarse K of the first density and has less noise than K_coarse(D). Few integrals can be skipped (PTCDA: 150 -> 120 ms)
         if self.last is not None and self.last.shape == dms.shape:
             good = abs(dms - self.last).max() < SWITCH
         else:  # first density: an idempotent one comes from a previous geometry (MD, optimization) and is good, the atomic guess is not idempotent
-            self.dK, D = None, dms * (.5 if len(dms) == 1 else 1.)
+            self.ref, D = None, dms * (.5 if len(dms) == 1 else 1.)
             good = abs(D @ self.S @ D - D).max() < IDEM
-        K = self._build(dms, coarse)
-        log.timer(f'GPU COSX K, level {coarse.level}, {coarse.size} points', *t0)
-        if good and fine != coarse.level and (self.dK is None or abs(dms - self.dK_dm).max() > 5 * SWITCH):
-            self.dK, self.dK_dm = self._build(dms, self.grid(fine)) - K, dms
-            log.timer(f'GPU COSX K, correction to level {fine}, {self.grid(fine).size} points', *t0)
-        if self.dK is not None:
-            K += self.dK
+        if good and (self.ref is None or not self.ref[2] or abs(dms - self.ref[0]).max() > 5 * SWITCH):
+            self.ref = dms, self._final_k(dms), True
+            log.timer('GPU COSX K, final grid', *t0)
+        elif self.ref is None:
+            self.ref = dms, self._build(dms, self.grid(self.levels[0])), self.levels[0] == self.levels[-1]
+            log.timer(f'GPU COSX K, level {self.levels[0]}, {self.grid(self.levels[0]).size} points', *t0)
+        K = self.ref[1]
+        if self.ref[0] is not dms:
+            K = K + self._build(dms - self.ref[0], self.grid(self.levels[0]), CUT_CHANGE)
+            log.timer(f'GPU COSX K, change of the density, level {self.levels[0]}', *t0)
         self.last = dms
-        return K.reshape(np.shape(dm))
+        return K.copy().reshape(np.shape(dm))
+
+    def _carried(self, what, shape):
+        '''Correction medium -> final grid of a geometry less than carry_max Bohr away, or None.'''
+        key, R, x = self.carry.get(what, (None, None, None))
+        if key == (self.key, shape) and np.linalg.norm(self.mol.atom_coords() - R, axis=1).max() < self.carry_max:
+            return x
+
+    def _final(self, what, shape, f):
+        '''f(level) on the final grid, or on the medium one + correction carried from a previous geometry.'''
+        fine = self.levels[-1]
+        if self.carry is None or fine <= MEDIUM:
+            return f(fine)
+        x, m = self._carried(what, shape), f(MEDIUM)
+        if x is None:
+            y = f(fine)
+            self.carry[what] = (self.key, shape), self.mol.atom_coords(), y - m
+            return y
+        return m + x
+
+    def _final_k(self, dms):
+        return self._final('K', dms.shape, lambda l: self._build(dms, self.grid(l)))
 
     def force(self, dm):
         '''Force of E = -c sum_s Tr(D_s K_s), c = 1/4 for one closed-shell density matrix, 1/2 for two spins, on the final grid, (natm,3).'''
         dms = np.asarray(dm)
         c, dms = (.25 if dms.ndim == 2 else .5), dms.reshape(-1, *dms.shape[-2:])
-        g = self.grid(self.levels[-1])
+        return self._final('F', dms.shape, lambda l: self._force(dms, c, self.grid(l)))
+
+    def _force(self, dms, c, g):
         K0, fc = self._products(g, g.P @ dms, force=True)
         fc *= 4 * c
         # overlap fit: dP = Sn^-1 (dS - dSn Sn^-1 S)/2
@@ -358,9 +387,12 @@ class CosxPlan:
 
 
 def cosx_plan(mf):
-    '''CosxPlan of mf, kept on mf.with_df until reset() or another functional.'''
+    '''CosxPlan of mf, kept on mf.with_df until reset() or another functional. with_df.cosx_carry (Bohr, 0 = off): corrections of the medium grid are kept while no atom moves further.'''
     from .df_k import k_operators
     d, ops = mf.with_df, k_operators(mf)
     if not isinstance(d._k_plan, CosxPlan) or d._k_plan.ops != ops or d._k_plan.mol is not mf.mol or d._k_plan.ctx is not get_ctx() or d._k_plan.levels != tuple(d.cosx_levels or LEVELS):
-        d._k_plan = CosxPlan(mf.mol, ops, d.cosx_levels)
+        d._k_plan = p = CosxPlan(mf.mol, ops, d.cosx_levels)
+        if d.cosx_carry:
+            m = mf.mol
+            p.carry, p.carry_max, p.key = d._cosx_corr, d.cosx_carry, (ops, p.levels, m.nelec, m.cart, m._bas.tobytes(), m._env[m.nbas and m._bas[:, 5].min():].tobytes())
     return d._k_plan

@@ -393,6 +393,97 @@ void GTOdf_j_ip1_force(int (*ip1)(), int (*ip1ip2)(), double *de, double *dm, do
         free(cq);
 }
 
+/*
+ * q(ish,jsh) = max sqrt((nabla_i j|nabla_i j)), the bra factor of the screening in GTOdf_k_ip1_force.
+ */
+void GTOdf_ip1_schwarz(int (*ip1ip2)(), double *q, int nbas_ao, int *ao_loc,
+                       int *atm, int natm, int *bas, int nbas, double *env)
+{
+        const int ij_slice[8] = {0, nbas_ao, 0, nbas_ao, 0, nbas_ao, 0, nbas_ao};
+        const size_t di = GTOmax_shell_dim(ao_loc, ij_slice, 1);
+        const size_t nc = GTOmax_cache_size(ip1ip2, (int *)ij_slice, 4, atm, natm, bas, nbas, env);
+#pragma omp parallel
+{
+        double *buf = malloc(sizeof(double) * (di*di*di*di*9 + nc));
+        int ij;
+#pragma omp for schedule(dynamic, 4)
+        for (ij = 0; ij < nbas_ao*nbas_ao; ij++) {
+                int shls[4] = {ij / nbas_ao, ij % nbas_ao, ij / nbas_ao, ij % nbas_ao};
+                const size_t nij = (size_t)(ao_loc[shls[0]+1] - ao_loc[shls[0]]) * (ao_loc[shls[1]+1] - ao_loc[shls[1]]);
+                double q2 = 0;
+                int x;
+                if ((*ip1ip2)(buf, NULL, shls, atm, natm, bas, nbas, env, NULL, buf + di*di*di*di*9)) {
+                        for (x = 0; x < 9; x += 4) { for (size_t m = 0; m < nij; m++) {
+                                q2 = MAX(q2, fabs(buf[(x*nij+m)*nij+m]));
+                        } }
+                }
+                q[ij] = sqrt(q2);
+        }
+        free(buf);
+}
+}
+
+/*
+ * Forces from int3c2e_ip1 contracted with a three-index density, for the auxiliary shells ksh0..ksh1-1 (numbered after the AO shells):
+ *   g(i,P) = sum_j G_Pij (nabla_i j|P),   de[atom(i)] -= 2 g,   de[atom(P)] += 2 g  (as in GTOdf_j_ip1_force)
+ * gamma[j][P][i], symmetric in i,j.  The triple is skipped if q(i,j) sqrt((P|P)) max|G_Pij| <= cutoff.
+ */
+void GTOdf_k_ip1_force(int (*ip1)(), double *de, double *gamma, double *q, double *aux_q, double cutoff, int aux_response,
+                       int ksh0, int ksh1, int nbas_ao, int *ao_loc, CINTOpt *cintopt,
+                       int *atm, int natm, int *bas, int nbas, double *env)
+{
+        const size_t nao = ao_loc[nbas_ao], np = ao_loc[ksh1] - ao_loc[ksh0];
+        const int nks = ksh1 - ksh0;
+        const int slice[6] = {0, nbas_ao, 0, nbas_ao, ksh0, ksh1};
+        const size_t di = GTOmax_shell_dim(ao_loc, slice, 1);
+        const size_t dk = GTOmax_shell_dim(ao_loc, slice+4, 1);
+        const size_t nc = GTOmax_cache_size(ip1, (int *)slice, 3, atm, natm, bas, nbas, env);
+#pragma omp parallel
+{
+        double *buf = malloc(sizeof(double) * (di*di*dk*3 + nc));
+        double *f = calloc(natm*3, sizeof(double));
+        int ijk, n;
+#pragma omp for schedule(dynamic, 16)
+        for (ijk = 0; ijk < nbas_ao*nbas_ao*nks; ijk++) {
+                const int ij = ijk / nks, ish = ij / nbas_ao, jsh = ij % nbas_ao, ksh = ksh0 + ijk % nks;
+                const double qq = q[ij] * aux_q[ksh-nbas_ao];
+                if (qq == 0) {
+                        continue;
+                }
+                const int ni = ao_loc[ish+1] - ao_loc[ish], nj = ao_loc[jsh+1] - ao_loc[jsh], nk = ao_loc[ksh+1] - ao_loc[ksh];
+                const double *g0 = gamma + (ao_loc[jsh]*np + ao_loc[ksh]-ao_loc[ksh0])*nao + ao_loc[ish];
+                double gmax = 0;
+                int i, j, k, x;
+                for (j = 0; j < nj; j++) { for (k = 0; k < nk; k++) { for (i = 0; i < ni; i++) {
+                        gmax = MAX(gmax, fabs(g0[(j*np+k)*nao+i]));
+                } } }
+                int shls[3] = {ish, jsh, ksh};
+                if (qq * gmax <= cutoff || !(*ip1)(buf, NULL, shls, atm, natm, bas, nbas, env, cintopt, buf + di*di*dk*3)) {
+                        continue;
+                }
+                double *fi = f + 3 * bas[ATOM_OF+ish*BAS_SLOTS];
+                double *fk = f + 3 * bas[ATOM_OF+ksh*BAS_SLOTS];
+                const double *pb = buf;
+                for (x = 0; x < 3; x++) {
+                        double g = 0;
+                        for (k = 0; k < nk; k++) { for (j = 0; j < nj; j++) { for (i = 0; i < ni; i++, pb++) {
+                                g += *pb * g0[(j*np+k)*nao+i];
+                        } } }
+                        fi[x] -= 2 * g;
+                        if (aux_response) {
+                                fk[x] += 2 * g;
+                        }
+                }
+        }
+#pragma omp critical
+        for (n = 0; n < natm*3; n++) {
+                de[n] += f[n];
+        }
+        free(f);
+        free(buf);
+}
+}
+
 void GTOnr3c_drv(int (*intor)(), void (*fill)(), double *eri, int comp,
                  int *shls_slice, int *ao_loc, CINTOpt *cintopt,
                  int *atm, int natm, int *bas, int nbas, double *env)

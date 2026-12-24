@@ -48,12 +48,17 @@ def get_veff(ks_grad, mol=None, dm=None):
         de = plan.nr_rks_xc_force(dm)
         t0 = logger.timer(ks_grad, 'vxc (GPU)', *t0)
         aux = numpy.zeros((mol.natm, 3))
-        if ni.libxc.is_hybrid_xc(mf.xc):
+        hybrid = ni.libxc.is_hybrid_xc(mf.xc)
+        k_force = hybrid and df_rhf_grad.can_k_force(mf)
+        if hybrid and not k_force:
             veff, aux_jk = _get_jk_veff(ks_grad, mol, dm)
             if ks_grad.auxbasis_response:
                 aux = aux_jk
         else:
             de += df_rhf_grad.get_j_force(ks_grad, mol, dm, engine='gpu' if ks_grad._nuc_in_veff else 'auto', nuc=ks_grad._nuc_in_veff)
+            if k_force:
+                from pyscf.OpenCL.df_k import k_operators
+                de += df_rhf_grad.get_k_force(ks_grad, mol, dm, ops=k_operators(mf))
             veff = numpy.zeros((3,) + numpy.shape(dm))
         return lib.tag_array(veff, exc1_grid=None, exc1_atom=de, aux=aux)
 

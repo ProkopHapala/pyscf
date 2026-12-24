@@ -265,6 +265,8 @@ class Gradients(uhf_grad.Gradients):
         method, the grid response in DFT numerical integration can be put in
         this function.
         '''
+        if getattr(envs['vhf'], 'exc1_atom', None) is not None:  # contracted on the GPU, see df/grad/uks.py
+            return envs['vhf'].exc1_atom[atom_id].copy()
         if self.grid_response:
             vhf = envs['vhf']
             log = envs['log']

@@ -44,6 +44,20 @@ def _get_j_overlap_pool():
     return _J_OVERLAP_POOL
 
 
+def _hybrid_overlaps_j(ks):
+    if getattr(getattr(ks, 'with_df', None), 'k_backend', 1) != 2:
+        return False
+    from pyscf.OpenCL.df_k import overlaps_cpu_j
+    return overlaps_cpu_j(ks)
+
+
+def _gpu_rsh_k(ks):
+    if getattr(getattr(ks, 'with_df', None), 'k_backend', 1) != 2:
+        return False
+    from pyscf.OpenCL.df_k import uses_gpu_rsh_k
+    return uses_gpu_rsh_k(ks)
+
+
 def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
     '''Coulomb + XC functional
 
@@ -76,7 +90,7 @@ def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
 
     Overlap (``ks.overlap_j_xc``, default True when applicable):
         For ``backend==2`` (NVIDIA OpenCL GPU XC) with CPU DF-J
-        (``with_df.backend==1``), pure DFT (no hybrid/NLC), CPU ``get_j`` runs
+        (``with_df.backend==1``), pure DFT or hybrid with GPU K (``with_df.k_backend==2``), no NLC, CPU ``get_j`` runs
         concurrently with GPU XC. Wall ≈ max(t_XC, t_J) instead of t_XC+t_J.
         Set ``mf.overlap_j_xc = False`` to force serial for debugging.
     '''
@@ -100,7 +114,7 @@ def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
     overlap_j = (
         backend == 2
         and hermi != 2
-        and not hybrid
+        and (not hybrid or _hybrid_overlaps_j(ks))
         and not ks.do_nlc()
         and df_backend == 1
         and getattr(ks, 'overlap_j_xc', True)
@@ -179,7 +193,15 @@ def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
         vxc += vj
     else:
         omega, alpha, hyb = ni.rsh_and_hybrid_coeff(ks.xc, spin=mol.spin)
-        if omega == 0:
+        if omega != 0 and _gpu_rsh_k(ks):
+            from pyscf.OpenCL.df_k import get_k_rsh
+            vk = get_k_rsh(ks, _dm)
+            vj = ks.get_j(mol, _dm, hermi) if j_future is None else j_future.result()
+        elif j_future is not None:  # omega == 0, K on the GPU after XC
+            vk = ks.get_k(mol, _dm, hermi)
+            vj = j_future.result()
+            vk *= hyb
+        elif omega == 0:
             vj, vk = ks.get_jk(mol, _dm, hermi)
             vk *= hyb
         elif alpha == 0: # LR=0, only SR exchange

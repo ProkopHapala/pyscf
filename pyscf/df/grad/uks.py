@@ -42,6 +42,17 @@ def get_veff(ks_grad, mol=None, dm=None):
     ni = mf._numint
     grids, nlcgrids = rks_grad._initialize_grids(ks_grad)
 
+    plan = rks_grad._gpu_xc_plan(ks_grad, grids)
+    hybrid = ni.libxc.is_hybrid_xc(mf.xc)
+    if plan is not None and (not hybrid or df_rhf_grad.can_k_force(mf)):
+        # Per-atom forces are formed directly, as in df/grad/rks.py; J depends on the total density only
+        de = plan.nr_uks_xc_force(dm) + df_rhf_grad.get_j_force(ks_grad, mol, dm[0]+dm[1], engine='auto')
+        if hybrid:
+            from pyscf.OpenCL.df_k import k_operators
+            de += df_rhf_grad.get_k_force(ks_grad, mol, dm, ops=k_operators(mf))
+        logger.timer(ks_grad, 'vxc + vj + vk forces', *t0)
+        return lib.tag_array(numpy.zeros((2,3) + numpy.shape(dm)[1:]), exc1_grid=None, exc1_atom=de, aux=numpy.zeros((mol.natm, 3)))
+
     mem_now = lib.current_memory()[0]
     max_memory = max(2000, ks_grad.max_memory*.9-mem_now)
     if ks_grad.grid_response:

@@ -142,7 +142,7 @@ __kernel void pbe_xc_{suffix}(
     __global {real} *exc,
     __global {real} *vrho,
     __global {real} *vsigma,
-    int ngrids)
+    int ngrids, float cx)  // cx: fraction of PBE exchange (0.75 for PBE0)
 {{
     int igrid = get_global_id(0);
     if (igrid >= ngrids) return;
@@ -160,9 +160,9 @@ __kernel void pbe_xc_{suffix}(
     {real} ex, er, es, ec, cr, cs;
     pbe_x_vxc_{suffix}(rho, sigma, &ex, &er, &es);
     pbe_c_vxc_{suffix}(rho, sigma, &ec, &cr, &cs);
-    exc[igrid] = ex + ec;
-    vrho[igrid] = er + cr;
-    vsigma[igrid] = es + cs;
+    exc[igrid] = cx * ex + ec;
+    vrho[igrid] = cx * er + cr;
+    vsigma[igrid] = cx * es + cs;
 }}
 
 __kernel void compute_wv_gga_{suffix}(

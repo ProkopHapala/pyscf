@@ -289,7 +289,7 @@ __kernel void pbe_xc_f32(
     __global float *exc,
     __global float *vrho,
     __global float *vsigma,
-    int ngrids)
+    int ngrids, float cx)  // cx: fraction of PBE exchange (0.75 for PBE0)
 {
     int igrid = get_global_id(0);
     if (igrid >= ngrids) return;
@@ -307,9 +307,9 @@ __kernel void pbe_xc_f32(
     float ex, er, es, ec, cr, cs;
     pbe_x_vxc_f32(rho, sigma, &ex, &er, &es);
     pbe_c_vxc_f32(rho, sigma, &ec, &cr, &cs);
-    exc[igrid] = ex + ec;
-    vrho[igrid] = er + cr;
-    vsigma[igrid] = es + cs;
+    exc[igrid] = cx * ex + ec;
+    vrho[igrid] = cx * er + cr;
+    vsigma[igrid] = cx * es + cs;
 }
 
 __kernel void sanitize_pbe_xc_f32(
@@ -617,7 +617,7 @@ __kernel void pbe_xc_f64(
     __global double *exc,
     __global double *vrho,
     __global double *vsigma,
-    int ngrids)
+    int ngrids, float cx)  // cx: fraction of PBE exchange (0.75 for PBE0)
 {
     int igrid = get_global_id(0);
     if (igrid >= ngrids) return;
@@ -635,9 +635,9 @@ __kernel void pbe_xc_f64(
     double ex, er, es, ec, cr, cs;
     pbe_x_vxc_f64(rho, sigma, &ex, &er, &es);
     pbe_c_vxc_f64(rho, sigma, &ec, &cr, &cs);
-    exc[igrid] = ex + ec;
-    vrho[igrid] = er + cr;
-    vsigma[igrid] = es + cs;
+    exc[igrid] = cx * ex + ec;
+    vrho[igrid] = cx * er + cr;
+    vsigma[igrid] = cx * es + cs;
 }
 
 __kernel void compute_wv_gga_f64(

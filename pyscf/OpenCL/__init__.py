@@ -10,6 +10,7 @@ from .tile_config import (
 
 _KERNELS_FILE = os.path.join(os.path.dirname(__file__), 'kernels.cl')
 _PBE_FILE = os.path.join(os.path.dirname(__file__), 'pbe.cl')
+_PBE_POL_FILE = os.path.join(os.path.dirname(__file__), 'pbe_pol.cl')
 
 _ctx = None
 _queue = None
@@ -85,6 +86,8 @@ def init_device(device_name=None, quiet=False, tile_config=None, force_rebuild=F
 
     with open(_PBE_FILE, 'r') as f:
         pbe_src = f.read()
+    with open(_PBE_POL_FILE, 'r') as f:
+        pbe_src += '\n' + f.read()
     with open(_KERNELS_FILE, 'r') as f:
         kernel_src = pbe_src + '\n' + f.read()
     build_opts = cfg.build_options()

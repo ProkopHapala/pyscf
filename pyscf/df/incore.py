@@ -126,11 +126,20 @@ def fill_2c2e(mol, auxmol_or_auxbasis, intor='int2c2e', comp=None, hermi=1, out=
 
 # Note the temporary memory usage is about twice as large as the return cderi
 # array
+def _int2c_omega(auxmol, intor, omega, **kw):
+    if omega is None:
+        return auxmol.intor(intor, **kw)
+    with auxmol.with_range_coulomb(omega):
+        return auxmol.intor(intor, **kw)
+
 def cholesky_eri(mol, auxbasis='weigend+etb', auxmol=None,
                  int3c='int3c2e', aosym='s2ij', int2c='int2c2e', comp=1,
                  max_memory=MAX_MEMORY, decompose_j2c='cd',
-                 lindep=LINEAR_DEP_THR, verbose=0, fauxe2=aux_e2):
+                 lindep=LINEAR_DEP_THR, verbose=0, fauxe2=aux_e2, ops=((1., None),), low=None):
     '''
+    ops: the interaction as a sum of (factor, omega) terms, omega as in ``mol.omega`` (0: full Coulomb, None: that of ``mol``).
+    low: metric factor of kind ``decompose_j2c`` ('cd' or 'eig') if the caller has it already.
+
     Returns:
         2D array of (naux,nao*(nao+1)/2) in C-contiguous
     '''
@@ -146,8 +155,10 @@ def cholesky_eri(mol, auxbasis='weigend+etb', auxmol=None,
     elif mol.cart and not auxmol.cart:
         raise RuntimeError('Cartesian orbitals for mol and spherical orbitals for auxmol not supported')
 
-    j2c = auxmol.intor(int2c, hermi=1)
-    if decompose_j2c == 'eig':
+    j2c = sum(fac * _int2c_omega(auxmol, int2c, om, hermi=1) for fac, om in ops) if low is None else None
+    if low is not None:
+        pass
+    elif decompose_j2c == 'eig':
         low = _eig_decompose(mol, j2c, lindep)
     else:
         try:
@@ -181,7 +192,12 @@ def cholesky_eri(mol, auxbasis='weigend+etb', auxmol=None,
     shranges = _guess_shell_ranges(mol, buflen, aosym)
     log.debug1('shranges = %s', shranges)
 
-    cintopt = gto.moleintor.make_cintopt(atm, bas, env, int3c)
+    envs = []
+    for fac, om in ops:
+        env_om = env.copy()
+        if om is not None:
+            env_om[gto.PTR_RANGE_OMEGA] = om
+        envs.append((fac, env_om, gto.moleintor.make_cintopt(atm, bas, env_om, int3c)))
     bufs1 = numpy.empty((comp*max([x[2] for x in shranges]),naoaux))
     bufs2 = numpy.empty_like(bufs1)
 
@@ -191,8 +207,13 @@ def cholesky_eri(mol, auxbasis='weigend+etb', auxmol=None,
                   istep+1, len(shranges), *sh_range)
         bstart, bend, nrow = sh_range
         shls_slice = (bstart, bend, 0, mol.nbas, mol.nbas, mol.nbas+auxmol.nbas)
-        ints = gto.moleintor.getints3c(int3c, atm, bas, env, shls_slice, comp,
+        fac, env_om, cintopt = envs[0]
+        ints = gto.moleintor.getints3c(int3c, atm, bas, env_om, shls_slice, comp,
                                        aosym, ao_loc, cintopt, out=bufs1)
+        if fac != 1:
+            ints *= fac
+        for fac, env_om, cintopt in envs[1:]:
+            ints += fac * gto.moleintor.getints3c(int3c, atm, bas, env_om, shls_slice, comp, aosym, ao_loc, cintopt)
 
         if ints.ndim == 3 and ints.flags.f_contiguous:
             ints = lib.transpose(ints.T, axes=(0,2,1), out=bufs2).reshape(naoaux,-1)

@@ -38,6 +38,10 @@ def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
     if dm.ndim == 2:  # RHF DM
         logger.warn(ks, 'Incompatible dm dimension. Treat dm as RHF density matrix.')
         dm = numpy.repeat(dm[None]*.5, 2, axis=0)
+    backend = getattr(ks, 'backend', 1)  # 1=CPU, 2=GPU, 3=both, as in rks.get_veff
+    if backend & 2 and ks.__dict__.get('_xc_gpu_plan') is None and '_gpu_profile_args' in ks.__dict__:
+        from pyscf.OpenCL.gpu_profiles import apply_gpu_profile
+        apply_gpu_profile(ks, **ks._gpu_profile_args, keep_scf_kw=True)  # new geometry after reset(), e.g. scanners
     if ks.grids.coords is None:
         ks.initialize_grids(mol, dm)
 
@@ -46,11 +50,28 @@ def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
     ground_state = (dm.ndim == 3 and dm.shape[0] == 2)
 
     ni = ks._numint
+    incremental_jk = (ks._eri is None and ks.direct_scf and
+                      getattr(vhf_last, 'vj', None) is not None)
+    j_future = None
+    if (backend == 2 and hermi != 2 and (not ni.libxc.is_hybrid_xc(ks.xc) or rks._hybrid_overlaps_j(ks)) and not ks.do_nlc()
+        and getattr(getattr(ks, 'with_df', None), 'backend', 1) == 1 and getattr(ks, 'overlap_j_xc', True)):
+        # CPU DF-J of the total density on the worker thread while the GPU does XC, as in rks.get_veff
+        ddm = dm - numpy.asarray(dm_last) if incremental_jk else dm
+        j_future = rks._get_j_overlap_pool().submit(ks.get_j, mol, ddm[0]+ddm[1], hermi)
     if hermi == 2:  # because rho = 0
         n, exc, vxc = (0,0), 0, 0
     else:
         max_memory = ks.max_memory - lib.current_memory()[0]
-        n, exc, vxc = ni.nr_uks(mol, ks.grids, ks.xc, dm, max_memory=max_memory)
+        if backend & 2:
+            plan = getattr(ks, '_xc_gpu_plan', None)
+            if plan is None or getattr(ks, '_gpu_xc_path', None) != 'onthefly':
+                raise RuntimeError('GPU UKS needs an on-the-fly profile, e.g. apply_gpu_profile(mf, "production_box_gemm_gto"), before kernel()')
+            n, exc, vxc = plan.nr_uks_hermite_onthefly(dm, profile=ks.__dict__.get('_gpu_profile', False))
+        if backend & 1:
+            n_gpu, exc_gpu, vxc_gpu = (n, exc, vxc) if backend & 2 else (0, 0, 0)
+            n, exc, vxc = ni.nr_uks(mol, ks.grids, ks.xc, dm, max_memory=max_memory)
+            if backend & 2:
+                logger.info(ks, 'GPU/CPU comparison: nelec_err=%.2e exc_err=%.2e vxc_max_err=%.2e', abs(sum(n) - n_gpu), abs(exc - exc_gpu), abs(vxc - vxc_gpu).max())
         logger.debug(ks, 'nelec by numeric integration = %s', n)
         if ks.do_nlc():
             if ni.libxc.is_nlc(ks.xc):
@@ -65,8 +86,6 @@ def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
             logger.debug(ks, 'nelec with nlc grids = %s', n)
         t0 = logger.timer(ks, 'vxc', *t0)
 
-    incremental_jk = (ks._eri is None and ks.direct_scf and
-                      getattr(vhf_last, 'vj', None) is not None)
     if incremental_jk:
         dm_last = numpy.asarray(dm_last)
         dm = numpy.asarray(dm)
@@ -76,13 +95,21 @@ def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
         _dm = dm
     if not ni.libxc.is_hybrid_xc(ks.xc):
         vk = None
-        vj = ks.get_j(mol, _dm[0]+_dm[1], hermi)
+        vj = ks.get_j(mol, _dm[0]+_dm[1], hermi) if j_future is None else j_future.result()
         if incremental_jk:
             vj += vhf_last.vj
         vxc += vj
     else:
         omega, alpha, hyb = ni.rsh_and_hybrid_coeff(ks.xc, spin=mol.spin)
-        if omega == 0:
+        if omega != 0 and rks._gpu_rsh_k(ks):
+            from pyscf.OpenCL.df_k import get_k_rsh
+            vk = get_k_rsh(ks, _dm)
+            if j_future is None:
+                vj = ks.get_j(mol, _dm, hermi)
+        elif j_future is not None:  # omega == 0, K on the GPU after XC
+            vk = ks.get_k(mol, _dm, hermi)
+            vk *= hyb
+        elif omega == 0:
             vj, vk = ks.get_jk(mol, _dm, hermi)
             vk *= hyb
         elif alpha == 0: # LR=0, only SR exchange
@@ -99,7 +126,7 @@ def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
             vklr = ks.get_k(mol, _dm, hermi, omega=omega)
             vklr *= (alpha - hyb)
             vk += vklr
-        vj = vj[0] + vj[1]
+        vj = vj[0] + vj[1] if j_future is None else j_future.result()
         if incremental_jk:
             vj += vhf_last.vj
             vk += vhf_last.vk

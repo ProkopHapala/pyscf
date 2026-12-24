@@ -295,6 +295,10 @@ def get_jk(dfobj, dm, hermi=0, with_j=True, with_k=True, direct_scf_tol=1e-13):
             dfobj._gpu_df_j_warned = True
         from pyscf.OpenCL.df_jk import df_jk_gpu
         vj_gpu, vk_gpu = df_jk_gpu(dfobj, dm, hermi, with_j, with_k)
+    if backend == 1 and with_k and getattr(dfobj, 'k_backend', 1) == 2:
+        from pyscf.OpenCL.df_k import get_k as get_k_gpu
+        vk = get_k_gpu(dfobj, dm)
+        return (_get_jk_cpu(dfobj, dm, hermi, True, False, direct_scf_tol)[0] if with_j else None), vk
     if backend & 1:
         vj_cpu, vk_cpu = _get_jk_cpu(dfobj, dm, hermi, with_j, with_k, direct_scf_tol)
     if backend == 3:

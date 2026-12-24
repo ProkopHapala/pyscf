@@ -63,16 +63,16 @@ GPU offload of the RKS exchange–correlation grid integral (ρ projection → P
 - **FP32 XC noise floor** ~1e-7 Ha on PTCDA-scale molecules — use `conv_tol≥1e-6` for GPU XC production; hybrid FP32-then-FP64-polish cycles proposed but not implemented (report §4 item 8)
 - **`DF.build` is now the dominant MD-step cost (~58% on PTCDA)** — aux-basis choice, Schwarz-screened compact int3c, GPU int3c2e are the open levers (report §4 item 1–3)
 - box_gemm vmat off-diagonal `(ib,jb)+(jb,ib)` fusion and Morton/Z-order grid sort untried (report §4 items 4–5)
-- XC limited to **LDA + GGA PBE** on GPU eval path; other functionals fall back to CPU libxc (`xc_eval='cpu'`)
+- XC limited to **LDA + GGA PBE / PBE0** on GPU eval path; other functionals fall back to CPU libxc (`xc_eval='cpu'`)
 
-- XC limited to **LDA + GGA PBE** on GPU eval path; other functionals fall back to CPU libxc (`xc_eval='cpu'`)
-- **Meta-GGA / hybrid / range-separated** not ported
+- XC limited to **LDA + GGA PBE / PBE0** on GPU eval path; other functionals fall back to CPU libxc (`xc_eval='cpu'`)
+- **Meta-GGA / non-PBE hybrid functionals** not ported (`xc_eval='cpu'`); exact exchange of global and range-separated hybrids is on the GPU (`OpenCL/df_k.py`); VV10 is on the CPU
 - Large molecules (nao≈300+): precomp χ can exceed GPU memory; OTF path required
 - Tile defaults tuned on **benzene / RTX 3090** — re-validate on other GPUs (`doc/reports/GPU_benchmark_1650.md` for GTX 1650; `sweep_splitk_tiles.py --quick`)
 - `WGS_VMAT` optimal value is **profile-specific** (128 for split-K; 256 default for OTF tiled)
 - On **GTX 1650**, OTF often beats split-K; local mem 48 KiB blocks `NATILE=4` / large tiles. ~~PTCDA SCF prefers CPU `smallDFT` cache over GPU XC~~ **superseded 2026-12: `production_box_gemm_gto` beats CPU smallDFT ~19× on PTCDA even on GTX 1650**
 - `MAX_ITILE` / `MAX_AO_ATOM` compile-time caps — molecules with many atoms per tile need tile reconfig or kernel extension
-- K matrix on GPU via DF exists but PBE RKS production profile uses J only
+- Exact exchange: `production_box_gemm*` use the occupied-orbital `OpenCL/df_k.py`; the older full-density K of `DFJKPlan` (`with_df.backend & 2`) runs out of memory at nao ~ 330
 - `generate_pbe_cl.py` must be re-run when updating libxc PBE source
 - **DF `storage='auto'`** can silently spill `_cderi` to HDF5 when AO/GPU buffers compete for `max_memory` — always check `describe_cderi()` in large-mol benches (`doc/df_storage_and_benchmark_hygiene.md`)
 - **SCF setup e2e (PTCDA screened):** A0 **8.85 s** → A1 **3.17 s** → A2 **2.09 s** — [`doc/reports/2026-07-SCF_setup_breakdown.md`](reports/2026-07-SCF_setup_breakdown.md). **GPU f32 DF-J:** J rel ~5e-6 but E offset ~8 mHa; `conv_tol≥1e-3` required; SCF oscillates if tighter — figure `doc/reports/figures/2026-07-gpu-df-scf-convergence.png`. Production: CPU DF (`with_df.backend=1`).

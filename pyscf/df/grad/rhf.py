@@ -27,6 +27,7 @@ import ctypes
 import scipy.linalg
 from pyscf import gto
 from pyscf import lib
+from pyscf import gto
 from pyscf import scf
 from pyscf import df
 from pyscf.ao2mo.outcore import balance_partition
@@ -37,7 +38,7 @@ from functools import reduce
 from itertools import product
 from pyscf.ao2mo import _ao2mo
 from pyscf.df import df_jk
-from pyscf.df.incore import LINEAR_DEP_THR
+from pyscf.df.incore import LINEAR_DEP_THR, _int2c_omega
 
 LINEAR_DEP_THRESHOLD = LINEAR_DEP_THR
 
@@ -398,6 +399,104 @@ def get_j_force(mf_grad, mol=None, dm=None, cutoff=1e-12, engine='cpu', nuc=Fals
         de += numpy.array([g[:,p0:p1].sum(axis=1) for p0, p1 in auxmol.aoslice_by_atom()[:,2:]])
     logger.timer(mf_grad, 'df J force', *t0)
     return de
+
+def _check_metric_factor(mol, with_df, metric, kind, ops):
+    '''Raise unless this metric factor made ``_cderi`` (it is not unique for a near-singular metric): recompute the columns of one shell pair.'''
+    auxmol, sh = with_df.auxmol, mol.nbas - 1
+    i0, i1 = mol.ao_loc[sh], mol.ao_loc[sh+1]
+    pmol = mol + auxmol
+    I = 0
+    for f, w in ops:
+        with pmol.with_range_coulomb(w):
+            I = I + f * pmol.intor(mol._add_suffix('int3c2e'), shls_slice=(sh, sh+1, sh, sh+1, mol.nbas, pmol.nbas))
+    i, j = numpy.tril_indices(i1 - i0)
+    I = I[i, j].T
+    ref = scipy.linalg.solve_triangular(metric[0], I, lower=True) if kind == 'cd' else metric.dot(I)
+    i, j = i + i0, j + i0
+    B = numpy.vstack([b[:, i*(i+1)//2+j] for b in with_df.loop()])
+    if B.shape != ref.shape or abs(B - ref).max() > 1e-6 * abs(ref).max():
+        raise RuntimeError('K force: the metric factor does not match the DF tensor (tensor from elsewhere, or a near-singular metric); use with_df.k_backend = 1')
+
+
+def can_k_force(mf):
+    '''get_k_force() replaces the K part of get_jk(): SCF with GPU exchange (``with_df.k_backend == 2``).'''
+    from pyscf.OpenCL.df_k import overlaps_cpu_j
+    return overlaps_cpu_j(mf)
+
+
+def get_k_force(mf_grad, mol=None, dm=None, cutoff=1e-10, ops=((1., 0.),)):
+    '''Force of the exchange energy  E = -w sum_s Tr(D_s K_s)  (w = 1/4 for one closed-shell dm, 1/2 for two spins), (natm,3), FP64.
+    ops: the interaction, ``df_k.k_operators(mf)`` for the exchange of the functional incl. its prefactor; default 1/r.
+
+    With D_Pij = (P|Q)^-1 (Q|ij) between occupied orbitals (from the ``_cderi`` of the SCF):
+        dE = -2w [ G_Pmn d(mn|P) - 1/2 M_PQ d(P|Q) ],   G_P = C D_P C^T,   M = D D^T
+    so int3c2e_ip1 is screened and contracted on the fly; no (3,nao,nao) matrices and no int3c2e_ip2.
+    '''
+    from pyscf.OpenCL.df_k import occupied_orbitals, rsh_exchange_df
+    if mol is None: mol = mf_grad.mol
+    if dm is None: dm = mf_grad.base.make_rdm1()
+    t0 = (logger.process_clock(), logger.perf_counter())
+    with_df = mf_grad.base.with_df
+    auxmol = with_df.auxmol
+    fac = -1. if numpy.ndim(dm) == 3 else -.5  # -2w
+    if all(w == 0 for _, w in ops):
+        fac, ops = fac * sum(f for f, _ in ops), ((1., 0.),)
+    else:
+        with_df = rsh_exchange_df(with_df, ops)  # contains the prefactors
+        auxmol = with_df.auxmol
+    metric, kind = with_df._factor_metric()
+    _check_metric_factor(mol, with_df, metric, kind, ops)
+    orb = []  # C_mi, D_Pij s_i s_j
+    M = 0
+    for C, s in occupied_orbitals(dm)[0]:
+        no = s.size
+        if no == 0:
+            continue
+        C = numpy.asarray(C, order='F')
+        B = numpy.vstack([_ao2mo.nr_e2(b, C, (0, no, 0, no), aosym='s2', mosym='s2') for b in with_df.loop()])
+        D = scipy.linalg.solve_triangular(metric[0], B, lower=True, trans='T', overwrite_b=True, check_finite=False) if kind == 'cd' else lib.dot(metric.T, B)
+        assert D.shape[0] == auxmol.nao
+        i, j = numpy.tril_indices(no)
+        if mf_grad.auxbasis_response:
+            M = M + lib.dot(D * (numpy.where(i == j, 1., 2.) * s[i] * s[j]), D.T)
+        orb.append((C, numpy.asarray(D * (s[i] * s[j]), order='C')))
+    t1 = logger.timer_debug1(mf_grad, 'df K force: D_Pij', *t0)
+
+    pmol = mol + auxmol
+    nao, nbas = mol.nao, mol.nbas
+    ao_loc = numpy.append(mol.ao_loc, nao + auxmol.ao_loc[1:]).astype(numpy.int32)
+    ip1 = mol._add_suffix('int3c2e_ip1')
+    aux_q = numpy.maximum.reduceat(numpy.sqrt(abs(auxmol.intor('int2c2e', hermi=1).diagonal())), auxmol.ao_loc[:-1])
+    atm_bas = (pmol._atm.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(pmol.natm), pmol._bas.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(pmol.nbas))
+    ptr = lambda x: x.ctypes.data_as(ctypes.c_void_p)
+    q = numpy.empty((nbas, nbas))
+    libcgto.GTOdf_ip1_schwarz(getattr(libcgto, mol._add_suffix('int2e_ip1ip2')), q.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(nbas), ao_loc.ctypes.data_as(ctypes.c_void_p), *atm_bas, ptr(pmol._env))
+    terms = []  # factor, env, optimizer; q and aux_q of 1/r are bounds for erf(w r)/r too
+    for f, w in ops:
+        env = pmol._env.copy()
+        env[gto.PTR_RANGE_OMEGA] = w
+        terms.append((f, env, make_cintopt(pmol._atm, pmol._bas, env, ip1)))
+    de = numpy.zeros((pmol.natm, 3))
+    for b0, b1, n in balance_partition(auxmol.ao_loc, 120):
+        p0, p1 = auxmol.ao_loc[b0], auxmol.ao_loc[b1]
+        gamma = numpy.zeros((nao, (p1-p0)*nao))
+        for C, D in orb:
+            no = C.shape[1]
+            T = lib.dot(lib.unpack_tril(D[p0:p1]).reshape(-1, no), C.T).reshape(p1-p0, no, nao)
+            lib.dot(C, numpy.asarray(T.transpose(1, 0, 2), order='C').reshape(no, -1), fac, gamma, 1)
+        for f, env, cintopt in terms:
+            de1 = numpy.zeros_like(de)
+            libcgto.GTOdf_k_ip1_force(getattr(libcgto, ip1), ptr(de1), ptr(gamma), ptr(q), ptr(aux_q), ctypes.c_double(cutoff), ctypes.c_int(mf_grad.auxbasis_response),
+                                      ctypes.c_int(nbas+b0), ctypes.c_int(nbas+b1), ctypes.c_int(nbas), ptr(ao_loc), cintopt, *atm_bas, ptr(env))
+            de += f * de1
+    de = de[:mol.natm] + de[mol.natm:]
+    if mf_grad.auxbasis_response and orb:
+        g = fac * numpy.einsum('xpq,pq->xp', sum(f * _int2c_omega(auxmol, 'int2c2e_ip1', w, aosym='s1') for f, w in ops), M)
+        de += numpy.array([g[:,p0:p1].sum(axis=1) for p0, p1 in auxmol.aoslice_by_atom()[:,2:]])
+    logger.timer_debug1(mf_grad, 'df K force: contraction', *t1)
+    logger.timer(mf_grad, 'df K force', *t0)
+    return de
+
 
 def _int3c_wrapper(mol, auxmol, intor, aosym):
     ''' Convenience wrapper for getints '''

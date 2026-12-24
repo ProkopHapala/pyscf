@@ -65,14 +65,19 @@ TIMING_STAGE_ORDER = (
     'gpu_total', 'gpu_total_cl', 'host_total', 'wall_profiled', 'n_blocks',
 )
 
-def _is_pbe_xc(xc_code):
-    s = str(xc_code).upper().replace(' ', '')
-    if s != 'PBE' and 'GGA_X_PBE' not in s:
-        return False
-    for bad in ('PBE_SOL', 'PBESOL', 'RPBE', 'PBE0', 'PBELOC', 'PBEINT', 'PBE_VWN', 'PBE_MOL'):
-        if bad in s:
-            return False
-    return s == 'PBE' or ('GGA_X_PBE' in s and 'GGA_C_PBE' in s)
+def _pbe_x_scale(xc_code):
+    '''Fraction of PBE exchange if xc_code is a*PBE_X + PBE_C, with or without global exact exchange (PBE: 1, PBE0: 0.75); else None.'''
+    from pyscf.dft import libxc
+    if libxc.is_nlc(xc_code):
+        return None
+    hyb, fn = libxc.parse_xc(xc_code)
+    if hyb[2] != 0:  # range separated
+        return None
+    fn = {k: v for k, v in fn if v != 0}
+    if fn == {libxc.XC_CODES['PBE0']: 1}:
+        return 0.75
+    x, c = libxc.XC_CODES['GGA_X_PBE'], libxc.XC_CODES['GGA_C_PBE']
+    return float(fn[x]) if set(fn) == {x, c} and fn[c] == 1 else None
 
 def _resolve_xc_eval(xc_eval, gpu_xc, xc_code, xctype):
     '''Resolve XC evaluation backend.
@@ -90,8 +95,8 @@ def _resolve_xc_eval(xc_eval, gpu_xc, xc_code, xctype):
     prec = 'pbe_f32' if gpu_xc in (None, 'auto') else gpu_xc
     if prec not in ('pbe_f32', 'pbe_f64'):
         raise ValueError(f"gpu_xc={gpu_xc!r}; use auto, pbe_f32, pbe_f64, or cpu/libxc for debug")
-    if xctype != 'GGA' or not _is_pbe_xc(xc_code):
-        raise ValueError(f"xc_eval='gpu' requires unmodified PBE GGA (xc_code={xc_code!r}); use xc_eval='cpu'")
+    if xctype != 'GGA' or _pbe_x_scale(xc_code) is None:
+        raise ValueError(f"xc_eval='gpu' requires PBE or a global PBE hybrid such as PBE0 (xc_code={xc_code!r}); use xc_eval='cpu'")
     return 'gpu', prec
 
 
@@ -907,7 +912,7 @@ class XCGridPlan:
             def _pbe_f32():
                 _knl(self.prg, 'pbe_xc_f32')(
                     self.queue, (round_up(ngrids, TILE),), (TILE,),
-                    st['buf_rho'], st['buf_exc'], st['buf_vrho'], st['buf_vsigma'], np.int32(ngrids))
+                    st['buf_rho'], st['buf_exc'], st['buf_vrho'], st['buf_vsigma'], np.int32(ngrids), np.float32(_pbe_x_scale(self.xc_code)))
                 _knl(self.prg, 'sanitize_pbe_xc_f32')(
                     self.queue, (round_up(ngrids, TILE),), (TILE,),
                     st['buf_exc'], st['buf_vrho'], st['buf_vsigma'], np.int32(ngrids))
@@ -924,7 +929,7 @@ class XCGridPlan:
                 cl.enqueue_copy(self.queue, st['buf_rho64'], st['rho64_host']).wait()
                 _knl(self.prg, 'pbe_xc_f64')(
                     self.queue, (round_up(ngrids, TILE),), (TILE,),
-                    st['buf_rho64'], st['buf_exc'], st['buf_vrho'], st['buf_vsigma'], np.int32(ngrids))
+                    st['buf_rho64'], st['buf_exc'], st['buf_vrho'], st['buf_vsigma'], np.int32(ngrids), np.float32(_pbe_x_scale(self.xc_code)))
                 _knl(self.prg, 'compute_wv_gga_f64')(
                     self.queue, (round_up(ngrids, TILE),), (TILE,),
                     st['buf_weight64'], st['buf_vrho'], st['buf_vsigma'], st['buf_rho64'],
@@ -1709,7 +1714,15 @@ class XCGridPlan:
 
         ot_xc = {**ot, 'rho_host': ot['rho32_full'], 'wv_host': ot['wv_full'], 'weight64': ot['weight']}
         nelec, excsum = self._xc_after_rho(ot_xc, ngrids, self.xctype, timing=timing)
+        return nelec, excsum, self._vmat_from_wv(timing, profile)
 
+    def _vmat_from_wv(self, timing=None, profile=False):
+        '''Vxc matrix (nao, nao) from the weighted potential in ``otf['buf_wv']``; shared by RKS and each spin of UKS.'''
+        ot = self.otf
+        ncart = ot['ncart']
+        ngrids = self.ngrids
+        nao = self.nao
+        buf_c2s = ot['ao_eval'].buf_c2s if ot['ao_eval'] is not None else None
         inc = 'k_wv_inc' in ot
         if inc:  # integrate only the change of wv since the last call; profile=True always times a full one
             full = profile or self.vmat_inc_eps <= 0 or ot['vmat_calls'] % self.VMAT_FULL_EVERY == 0
@@ -1758,7 +1771,87 @@ class XCGridPlan:
         if timing is not None:
             _finalize_gpu_timing(timing)
             self.last_timing = timing
+        return vmat
+
+    def _uks_rho_xc(self, dm, timing=None):
+        '''Spin densities and polarized XC: fills ``otf['buf_wv_s'][0:2]`` and puts the total density into buf_rho. Returns nelec, excsum.'''
+        if not getattr(self, '_otf_ready', False):
+            raise RuntimeError('Call setup_onthefly() or setup_xc_grid_gpu() before SCF')
+        ot = self.otf
+        ngrids = self.ngrids
+        gpu_xc = ot['xc_eval_mode'] == 'gpu'
+        if self.xctype != 'GGA' or (gpu_xc and ot['xc_gpu_prec'] != 'pbe_f32'):
+            raise NotImplementedError(f"GPU UKS: GGA only, FP32 PBE or xc_eval='cpu'; got {self.xc_code} ({self.xctype}, {ot['xc_gpu_prec']})")
+        dm32 = np.ascontiguousarray(dm, dtype=np.float32)
+        assert dm32.shape == (2, self.nao, self.nao), dm32.shape
+        nb = 16 * ngrids  # bytes of (value, gradient) in FP32
+        if 'buf_wv_s' not in ot:
+            mf = cl.mem_flags
+            for k in ('buf_rho_s', 'buf_wv_s'):
+                ot[k] = [cl.Buffer(self.ctx, mf.READ_WRITE, nb) for s in range(2)]
+            ot['inc_s'] = [{'buf_wv_ref': cl.Buffer(self.ctx, mf.READ_WRITE, nb), 'vmat_calls': 0} if 'k_wv_inc' in ot else {} for s in range(2)]
+        def _rho():
+            for s in range(2):
+                self._upload_dm_cart(dm32[s])
+                cl.enqueue_nd_range_kernel(self.queue, ot['k_rho'], ot['rho_global'], ot['rho_local'])
+                cl.enqueue_copy(self.queue, ot['buf_rho_s'][s], ot['buf_rho'], byte_count=nb)
+        profile_call(self.queue, _rho, timing, 'gpu_rho', 'gpu_rho_cl')
+        if gpu_xc:
+            out = []
+            def _xc():
+                _knl(self.prg, 'pbe_xc_pol_f32')(self.queue, (round_up(ngrids, TILE),), (TILE,), *ot['buf_rho_s'], ot['buf_weight'], ot['buf_rho'], ot['buf_exc'], *ot['buf_wv_s'], np.int32(ngrids), np.float32(_pbe_x_scale(self.xc_code)))
+                out.extend(_gpu_nelec_excsum(self.queue, self.prg, ot, ngrids))
+            profile_call(self.queue, _xc, timing, 'gpu_xc_pbe', 'gpu_xc_pbe_cl')
+            return tuple(out)
+        t0 = _time.perf_counter()
+        rho32 = np.empty((2, 4, ngrids), dtype=np.float32)
+        for s in range(2):
+            cl.enqueue_copy(self.queue, rho32[s], ot['buf_rho_s'][s]).wait()
+        exc, vxc = self.ni.eval_xc_eff(self.xc_code, rho32.astype(np.float64), deriv=1, xctype='GGA', spin=1)[:2]
+        wv = np.ascontiguousarray(ot['weight'] * vxc, dtype=np.float32)
+        wv[:, 0] *= 0.5
+        for s in range(2):
+            cl.enqueue_copy(self.queue, ot['buf_wv_s'][s], wv[s]).wait()
+        n = rho32[:, 0].sum(axis=0, dtype=np.float64)
+        cl.enqueue_copy(self.queue, ot['buf_rho'], n.astype(np.float32)).wait()
+        _timing_record(timing, 'host_xc_libxc', t0)
+        den = n * ot['weight']
+        return float(den.sum()), float(np.dot(den, exc))
+
+    def nr_uks_hermite_onthefly(self, dm, profile=False):
+        '''UKS counterpart of nr_rks_hermite_onthefly: dm (2,nao,nao) -> nelec (alpha+beta), exc, vmat (2,nao,nao).'''
+        timings = [{} if profile else None for i in range(3)]
+        nelec, excsum = self._uks_rho_xc(dm, timings[2])
+        ot = self.otf
+        inc_keys = ('buf_wv_ref', 'vmat_calls', 'vmat_acc')  # incremental-vmat history: one per spin, separate from RKS
+        rks_state = {k: ot[k] for k in inc_keys if k in ot}
+        vmat = np.empty((2, self.nao, self.nao))
+        for s in range(2):
+            cl.enqueue_copy(self.queue, ot['buf_wv'], ot['buf_wv_s'][s], byte_count=16 * self.ngrids)
+            if ot['inc_s'][s]:
+                ot.update(ot['inc_s'][s])
+                ot['k_wv_inc'].set_arg(2, ot['buf_wv_ref'])
+            vmat[s] = self._vmat_from_wv(timings[s], profile)
+            if ot['inc_s'][s]:
+                ot['inc_s'][s] = {k: ot[k] for k in inc_keys}
+        if rks_state:
+            ot.update(rks_state)
+            ot['k_wv_inc'].set_arg(2, ot['buf_wv_ref'])
+        if profile:
+            self.last_timing = _finalize_gpu_timing({k: sum(t.get(k, 0.0) for t in timings) for k in set().union(*timings)})
         return nelec, excsum, vmat
+
+    def nr_uks_xc_force(self, dm):
+        '''UKS counterpart of nr_rks_xc_force, dm (2,nao,nao).'''
+        if not self.has_xc_force:
+            raise RuntimeError('nr_uks_xc_force needs setup_onthefly(rho_mode=box_gemm*)')
+        self._uks_rho_xc(dm)
+        de = 0
+        for s in range(2):
+            self._upload_dm_cart(np.ascontiguousarray(dm[s], dtype=np.float32))
+            cl.enqueue_copy(self.queue, self.otf['buf_wv'], self.otf['buf_wv_s'][s], byte_count=16 * self.ngrids)
+            de = de + self._xc_force_from_wv()
+        return de
 
     def _upload_dm_cart(self, dm32):
         '''H2D density matrix and its Cartesian transform into ``otf['buf_dm_cart']``.'''
@@ -1793,6 +1886,12 @@ class XCGridPlan:
         _timing_record(timing, 'gpu_dm_cart', t0)
         profile_kernel(self.queue, ot['k_rho'], ot['rho_global'], ot['rho_local'], timing, 'gpu_rho', 'gpu_rho_cl')
         self._xc_after_rho({**ot, 'rho_host': ot['rho32_full'], 'wv_host': ot['wv_full'], 'weight64': ot['weight']}, ngrids, self.xctype, timing=timing)
+        return self._xc_force_from_wv(timing)
+
+    def _xc_force_from_wv(self, timing=None):
+        '''XC force (natm, 3) from ``otf['buf_wv']`` and ``otf['buf_dm_cart']``; shared by RKS and each spin of UKS.'''
+        ot = self.otf
+        ngrids = self.ngrids
         if 'k_force' not in ot:
             from .box_gemm import build_species_gto
             mf = cl.mem_flags

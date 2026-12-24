@@ -117,7 +117,7 @@ class DF(lib.StreamObject):
     _compatible_format = getattr(__config__, 'df_df_DF_compatible_format', False)
     _dataname = 'j3c'
 
-    _keys = {'mol', 'auxmol', 'backend', 'storage'}
+    _keys = {'mol', 'auxmol', 'backend', 'k_backend', 'storage'}
 
     def __init__(self, mol, auxbasis=None):
         self.mol = mol
@@ -140,9 +140,12 @@ class DF(lib.StreamObject):
         self._j_direct = None  # from build_j_direct()
         self._rsh_df = {}  # Range separated Coulomb DF objects
         self.backend = 1  # 1=CPU, 2=GPU(OpenCL), 3=both(compare)
+        self.k_backend = 1  # with backend=1: K on the CPU (1) or from occupied orbitals on the GPU (2), OpenCL/df_k.py
+        self._k_plan = None
+        self._k_df = None  # tensor of the combined operator of a range-separated hybrid, OpenCL/df_k.py:RSHExchangeDF
 
     __getstate__, __setstate__ = lib.generate_pickle_methods(
-            excludes=('_cderi_to_save', '_cderi', '_vjopt', '_j_only', '_j_direct', '_rsh_df'),
+            excludes=('_cderi_to_save', '_cderi', '_vjopt', '_j_only', '_j_direct', '_k_plan', '_k_df', '_rsh_df'),
             reset_state=True)
 
     @property
@@ -285,12 +288,15 @@ class DF(lib.StreamObject):
             self.auxmol = None
         self._cderi = None
         self._vjopt = None
-        self._j_only = self._j_direct = None
+        self._j_only = self._j_direct = self._k_plan = self._k_df = None
         self._rsh_df = {}
         return self
 
+    def _int2c(self):
+        return self.auxmol.intor('int2c2e', hermi=1)
+
     def _factor_metric(self):
-        j2c = self.auxmol.intor('int2c2e', hermi=1)
+        j2c = self._int2c()
         try:
             return scipy.linalg.cho_factor(j2c, lower=True), 'cd'
         except scipy.linalg.LinAlgError:

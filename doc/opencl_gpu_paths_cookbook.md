@@ -58,7 +58,8 @@ require_df_incore=True)`. Full note: `doc/df_storage_and_benchmark_hygiene.md`.
 **CPU DF-J ∥ GPU XC overlap:** for `backend==2` and CPU DF (`with_df.backend==1`),
 pure DFT, `get_veff` runs NVIDIA OpenCL XC on the main thread and f64 DF-J on a
 worker thread concurrently (`mf.overlap_j_xc=True` by default). Wall ≈
-`max(t_XC, t_J)`. Disable with `mf.overlap_j_xc=False`. Not used for hybrid/NLC
+`max(t_XC, t_J)`. Disable with `mf.overlap_j_xc=False`. Global and range-separated hybrids with GPU K (`with_df.k_backend==2`, default of
+the `production_box_gemm*` profiles, `OpenCL/df_k.py`) overlap J with XC + K. Not used for NLC
 or GPU DF (`fast_full_gpu`).
 
 ---
@@ -101,7 +102,7 @@ Each row is one **independent knob**. In principle any combination is *attempted
 | `'auto'` / `'pbe_f32'` | float32 PBE (production) |
 | `'pbe_f64'` | float64 PBE (slower, tighter wv) |
 
-**⚠** GPU PBE path: unmodified PBE GGA only. Meta-GGA / hybrid / range-separated → use CPU XC or extend kernels.
+**⚠** GPU PBE path: PBE and its global hybrids (PBE0) only. Meta-GGA / other hybrids / range-separated → use CPU XC or extend kernels.
 
 ### 2.4 DF Coulomb (J)
 
@@ -142,7 +143,7 @@ Not a separate “path” — applies on top of any variant above.
 | `xc_eval='cpu'` | ✓ (debug) | ✓ (debug) | ✓ (debug) | ✓ |
 | `df_backend=2` (GPU J) | ✓ | ✓ | ✓ | ✓ |
 | LDA functional | ✓ | **⚠** coalesced/radial N/I | **⚠** | tiled OK |
-| Meta-GGA / hybrid | CPU XC only | CPU XC only | CPU XC only | CPU XC only |
+| Meta-GGA / non-PBE hybrid | CPU XC only | CPU XC only | CPU XC only | CPU XC only |
 
 ### Synergy rules (reasonable paths)
 

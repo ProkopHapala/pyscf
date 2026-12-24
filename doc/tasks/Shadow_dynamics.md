@@ -71,10 +71,22 @@ Benzene/def2-SVP, grid 2, one force, ms: PBE 53 (Coulomb + nuclei 34, XC 16); PB
 - GPAW LCAO: local potentials on a uniform grid and two-center splines; no exchange (PBE). Forces there were not timed for this comparison.
 - Here: Gaussian three-center derivative integrals for J and K, and second derivatives of the AOs on an atom-centered grid for XC.
 
-Avoidable part:
-1. **The XC force computes density, functional and VV10 again**, although the SCF has just done it for the same density: 67 of the 98 ms for wB97M-V. Reuse the weighted potential of the last SCF cycle.
-2. Coulomb force: about half of the 34 ms is preparation in Python (pair distributions, Schwarz bounds, buffers), not integrals.
-3. Setup before the first cycle: grids, buffers, kernel objects are rebuilt for every geometry.
+Done the same evening (numbers above and in the next section are from before):
+1. The XC force reuses the potential of the last SCF cycle if it belongs to the same density (`XCGridPlan._has_wv`); before, density, functional and VV10 were computed twice. Exact, not an approximation. No effect with `xc_coarse_level`, whose last cycle does not use the fine grid.
+2. The Coulomb force runs on the worker thread beside XC and exchange (`df/grad/rks.py:j_force_async`; off with `mf.overlap_j_xc = False`).
+3. Nuclear attraction forces on the GPU also for hybrids and open shells.
+
+MD step of benzene, old and new code in alternating runs, ms:
+
+| | forces old | forces new | step old | step new |
+|---|---|---|---|---|
+| PBE | 54-55 | 38 | 160-166 | 137 |
+| PBE0, COSX | 93-97 | 67 | 289-306 | 270 |
+| wB97M-V, COSX | 199-203 | 97 | 785-793 | 696-698 |
+
+(One of the two new runs of PBE and PBE0 was disturbed by other programs, 178 and 387 ms per step, and is left out.)
+
+Largest part now: setup + first cycle, 340 of 697 ms for wB97M-V. In it: COSX grids on the CPU (~40 ms), XC and VV10 plans (~50 ms), both COSX grids evaluated in the first cycle.
 
 ## Expected gain in PySCF
 

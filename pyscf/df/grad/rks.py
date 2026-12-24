@@ -31,6 +31,14 @@ from pyscf.grad import rks as rks_grad
 from pyscf.df.grad import rhf as df_rhf_grad
 
 
+def j_force_async(ks_grad, *args, **kwargs):
+    '''Start get_j_force() on the worker thread of the SCF (its preparation on the CPU overlaps with XC and K on the GPU); returns a function that waits for it. Serial if ``mf.overlap_j_xc`` is False.'''
+    if not getattr(ks_grad.base, 'overlap_j_xc', True):
+        return lambda: df_rhf_grad.get_j_force(ks_grad, *args, **kwargs)
+    from pyscf.dft.rks import _get_j_overlap_pool
+    return _get_j_overlap_pool().submit(df_rhf_grad.get_j_force, ks_grad, *args, **kwargs).result
+
+
 def get_veff(ks_grad, mol=None, dm=None):
     '''Coulomb + XC functional
     '''
@@ -45,20 +53,22 @@ def get_veff(ks_grad, mol=None, dm=None):
     plan = rks_grad._gpu_xc_plan(ks_grad, grids)
     if plan is not None and numpy.ndim(dm) == 2:
         # Per-atom forces are formed directly; the returned matrix holds only what is left for the CPU (hybrid J/K).
-        de = plan.nr_rks_xc_force(dm)
-        t0 = logger.timer(ks_grad, 'vxc (GPU)', *t0)
         aux = numpy.zeros((mol.natm, 3))
         hybrid = ni.libxc.is_hybrid_xc(mf.xc)
         k_force = hybrid and df_rhf_grad.can_k_force(mf)
+        if k_force or not hybrid:
+            j_force = j_force_async(ks_grad, mol, dm, engine='gpu' if ks_grad._nuc_in_veff else 'auto', nuc=ks_grad._nuc_in_veff)
+        de = plan.nr_rks_xc_force(dm)
+        t0 = logger.timer(ks_grad, 'vxc (GPU)', *t0)
         if hybrid and not k_force:
             veff, aux_jk = _get_jk_veff(ks_grad, mol, dm)
             if ks_grad.auxbasis_response:
                 aux = aux_jk
         else:
-            de += df_rhf_grad.get_j_force(ks_grad, mol, dm, engine='gpu' if ks_grad._nuc_in_veff else 'auto', nuc=ks_grad._nuc_in_veff)
             if k_force:
                 from pyscf.OpenCL.df_k import k_operators
                 de += df_rhf_grad.get_k_force(ks_grad, mol, dm, ops=k_operators(mf), engine='auto')
+            de += j_force()
             veff = numpy.zeros((3,) + numpy.shape(dm))
         return lib.tag_array(veff, exc1_grid=None, exc1_atom=de, aux=aux)
 
@@ -169,7 +179,7 @@ class Gradients(rks_grad.Gradients):
     def _gpu_nuc(self):
         mf, mol = self.base, self.mol
         auxmol = getattr(mf.with_df, 'auxmol', None)
-        if (auxmol is None or rks_grad._gpu_xc_plan(self, rks_grad._initialize_grids(self)[0]) is None or mf._numint.libxc.is_hybrid_xc(mf.xc)
+        if (auxmol is None or rks_grad._gpu_xc_plan(self, rks_grad._initialize_grids(self)[0]) is None or (mf._numint.libxc.is_hybrid_xc(mf.xc) and not df_rhf_grad.can_k_force(mf))
             or getattr(mf, 'with_x2c', None) or mol.has_ecp() or mol._pseudo or mol.nucmod
             or getattr(self.get_hcore, '__func__', None) is not rhf_grad.GradientsBase.get_hcore):  # e.g. QM/MM adds its own terms
             return False

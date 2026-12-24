@@ -43,6 +43,7 @@ def cart_list(l):
     return [(i, j, l - i - j) for i in range(l, -1, -1) for j in range(l - i, -1, -1)]
 
 
+@lru_cache(None)
 def boys_table(mmax):
     '''F_m(T) at T = 0, T_STEP, .. T_MAX for m <= mmax, by downward recursion from the ascending series.'''
     T = np.arange(int(T_MAX / T_STEP) + 2) * T_STEP
@@ -56,6 +57,7 @@ def boys_table(mmax):
     F[:, mmax] = s * eT
     for m in range(mmax, 0, -1):
         F[:, m - 1] = (2 * T * F[:, m] + eT) / (2 * m - 1)
+    F.flags.writeable = False  # shared by all callers
     return F
 
 

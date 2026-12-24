@@ -29,6 +29,7 @@ from pyscf.lib import logger
 from pyscf.grad import rks as rks_grad
 from pyscf.grad import uks as uks_grad
 from pyscf.df.grad import rhf as df_rhf_grad
+from pyscf.df.grad import rks as df_rks_grad
 
 
 def get_veff(ks_grad, mol=None, dm=None):
@@ -46,10 +47,12 @@ def get_veff(ks_grad, mol=None, dm=None):
     hybrid = ni.libxc.is_hybrid_xc(mf.xc)
     if plan is not None and (not hybrid or df_rhf_grad.can_k_force(mf)):
         # Per-atom forces are formed directly, as in df/grad/rks.py; J depends on the total density only
-        de = plan.nr_uks_xc_force(dm) + df_rhf_grad.get_j_force(ks_grad, mol, dm[0]+dm[1], engine='auto')
+        j_force = df_rks_grad.j_force_async(ks_grad, mol, dm[0]+dm[1], engine='gpu' if ks_grad._nuc_in_veff else 'auto', nuc=ks_grad._nuc_in_veff)
+        de = plan.nr_uks_xc_force(dm)
         if hybrid:
             from pyscf.OpenCL.df_k import k_operators
             de += df_rhf_grad.get_k_force(ks_grad, mol, dm, ops=k_operators(mf), engine='auto')
+        de += j_force()
         logger.timer(ks_grad, 'vxc + vj + vk forces', *t0)
         return lib.tag_array(numpy.zeros((2,3) + numpy.shape(dm)[1:]), exc1_grid=None, exc1_atom=de, aux=numpy.zeros((mol.natm, 3)))
 
@@ -163,6 +166,17 @@ class Gradients(uks_grad.Gradients):
     get_j = df_rhf_grad.Gradients.get_j
     get_k = df_rhf_grad.Gradients.get_k
     get_veff = get_veff
+
+    _nuc_in_veff = False  # as in df/grad/rks.py
+    _gpu_nuc = df_rks_grad.Gradients._gpu_nuc
+    hcore_generator = df_rks_grad.Gradients.hcore_generator
+
+    def grad_elec(self, *args, **kwargs):
+        self._nuc_in_veff = self._gpu_nuc()
+        try:
+            return uks_grad.Gradients.grad_elec(self, *args, **kwargs)
+        finally:
+            self._nuc_in_veff = False
 
     def extra_force(self, atom_id, envs):
         e1 = uks_grad.Gradients.extra_force(self, atom_id, envs)

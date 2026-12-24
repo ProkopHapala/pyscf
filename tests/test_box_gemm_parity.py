@@ -323,7 +323,7 @@ def benzene_mf(xc='PBE', **kw):
     return mf
 
 
-@pytest.mark.parametrize('case,on_gpu', (('PBE', True), ('PBE0', False), ('finite_nuclei', False), ('extra_hcore', False)))
+@pytest.mark.parametrize('case,on_gpu', (('PBE', True), ('PBE0', True), ('finite_nuclei', False), ('extra_hcore', False)))
 def test_full_force_gpu_nuclear_attraction(case, on_gpu, monkeypatch):
     mf = benzene_mf('PBE0' if case == 'PBE0' else 'PBE', **({'nucmod': 'G'} if case == 'finite_nuclei' else {}))
     apply_gpu_profile(mf, 'production_box_gemm_gto', **({'xc_eval': 'cpu'} if case == 'PBE0' else {}))

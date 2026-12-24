@@ -1286,6 +1286,7 @@ class XCGridPlan:
             identical result); above it they are evaluated on the fly. 0 disables. See ``otf['phi_cache_bytes']``.
         rmax_mode: ``bbox`` (default) | ``corner`` | ``exact`` — Hermite table extent; see ``estimate_rmax_ang``.
         '''
+        self._wv_dm = None
         from . import init_device
         from .grid_screen import compute_atom_rcut, build_gtile_atom_lists
         from .box_gemm import split_coords4
@@ -1700,7 +1701,7 @@ class XCGridPlan:
 
         If nlcgrids has the same points as the XC grid and the functional runs on the host, VV10 joins its potential; otherwise it gets a plan of its own.
         '''
-        self.nlc = self._nlc_plan = None
+        self.nlc = self._nlc_plan = self._wv_dm = None
         if nlc_code is None:
             return self
         if not self.has_xc_force:
@@ -1716,6 +1717,12 @@ class XCGridPlan:
 
     _nlc_plan = None
     nlc_only = False
+    _wv_dm = None  # FP32 density matrix that the weighted potential on the device (buf_wv, for UKS buf_wv_s) belongs to; None: unknown
+
+    def _has_wv(self, dm32):
+        '''True if the potential of this density is still on the device, as after the last SCF cycle: forces need not compute it again.'''
+        return self._wv_dm is not None and self._wv_dm.shape == dm32.shape and abs(self._wv_dm - dm32).max() < 1e-6
+
 
     def nr_rks_hermite_onthefly(self, dm, profile=False):
         if not getattr(self, '_otf_ready', False):
@@ -1751,7 +1758,9 @@ class XCGridPlan:
         profile_kernel(self.queue, ot['k_rho'], ot['rho_global'], ot['rho_local'], timing, 'gpu_rho', 'gpu_rho_cl')
 
         ot_xc = {**ot, 'rho_host': ot['rho32_full'], 'wv_host': ot['wv_full'], 'weight64': ot['weight']}
+        self._wv_dm = None
         nelec, excsum = self._xc_after_rho(ot_xc, ngrids, self.xctype, timing=timing)
+        self._wv_dm = dm32.copy()  # dm32 may be the caller's array
         vmat = self._vmat_from_wv(timing, profile)
         if self._nlc_plan is not None:
             _, enlc, vnlc = self._nlc_plan.nr_rks_hermite_onthefly(dm)
@@ -1824,6 +1833,7 @@ class XCGridPlan:
         gpu_xc = ot['xc_eval_mode'] == 'gpu'
         if self.xctype == 'LDA' or (gpu_xc and ot['xc_gpu_prec'] != 'pbe_f32'):
             raise NotImplementedError(f"GPU UKS: GGA or meta-GGA, FP32 PBE or xc_eval='cpu'; got {self.xc_code} ({self.xctype}, {ot['xc_gpu_prec']})")
+        self._wv_dm = None
         dm32 = np.ascontiguousarray(dm, dtype=np.float32)
         assert dm32.shape == (2, self.nao, self.nao), dm32.shape
         nb = 4 * self.nvar * ngrids  # bytes of (value, gradient, [tau]) in FP32
@@ -1844,6 +1854,7 @@ class XCGridPlan:
                 _knl(self.prg, 'pbe_xc_pol_f32')(self.queue, (round_up(ngrids, TILE),), (TILE,), *ot['buf_rho_s'], ot['buf_weight'], ot['buf_rho'], ot['buf_exc'], *ot['buf_wv_s'], np.int32(ngrids), np.float32(_pbe_x_scale(self.xc_code)))
                 out.extend(_gpu_nelec_excsum(self.queue, self.prg, ot, ngrids))
             profile_call(self.queue, _xc, timing, 'gpu_xc_pbe', 'gpu_xc_pbe_cl')
+            self._wv_dm = dm32.copy()
             return tuple(out)
         t0 = _time.perf_counter()
         rho32 = np.empty((2, self.nvar, ngrids), dtype=np.float32)
@@ -1859,6 +1870,7 @@ class XCGridPlan:
         cl.enqueue_copy(self.queue, ot['buf_rho'], n.astype(np.float32)).wait()
         _timing_record(timing, 'host_xc_libxc', t0)
         den = n * ot['weight']
+        self._wv_dm = dm32.copy()
         return float(den.sum()), float(np.dot(den, exc))
 
     def nr_uks_hermite_onthefly(self, dm, profile=False):
@@ -1891,7 +1903,8 @@ class XCGridPlan:
         '''UKS counterpart of nr_rks_xc_force, dm (2,nao,nao).'''
         if not self.has_xc_force:
             raise RuntimeError('nr_uks_xc_force needs setup_onthefly(rho_mode=box_gemm*)')
-        self._uks_rho_xc(dm)
+        if not self._has_wv(np.asarray(dm, dtype=np.float32)):
+            self._uks_rho_xc(dm)
         de = 0
         for s in range(2):
             self._upload_dm_cart(np.ascontiguousarray(dm[s], dtype=np.float32))
@@ -1928,10 +1941,14 @@ class XCGridPlan:
         ngrids = self.ngrids
         timing = {} if profile else None
         t0 = _time.perf_counter()
-        self._upload_dm_cart(np.ascontiguousarray(dm, dtype=np.float32))
+        dm32 = np.ascontiguousarray(dm, dtype=np.float32)
+        self._upload_dm_cart(dm32)
         _timing_record(timing, 'gpu_dm_cart', t0)
-        profile_kernel(self.queue, ot['k_rho'], ot['rho_global'], ot['rho_local'], timing, 'gpu_rho', 'gpu_rho_cl')
-        self._xc_after_rho({**ot, 'rho_host': ot['rho32_full'], 'wv_host': ot['wv_full'], 'weight64': ot['weight']}, ngrids, self.xctype, timing=timing)
+        if not self._has_wv(dm32):
+            self._wv_dm = None
+            profile_kernel(self.queue, ot['k_rho'], ot['rho_global'], ot['rho_local'], timing, 'gpu_rho', 'gpu_rho_cl')
+            self._xc_after_rho({**ot, 'rho_host': ot['rho32_full'], 'wv_host': ot['wv_full'], 'weight64': ot['weight']}, ngrids, self.xctype, timing=timing)
+            self._wv_dm = dm32.copy()
         de = self._xc_force_from_wv(timing)
         return de if self._nlc_plan is None else de + self._nlc_plan.nr_rks_xc_force(dm)
 

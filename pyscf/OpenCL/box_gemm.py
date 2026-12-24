@@ -138,6 +138,7 @@ def build_species_gto(mol, eps=1e-7, margin_bohr=0.5):
     uniq = {}
     sp_ranges = []
     prim_rows = []
+    sp_rcut = []
     sh_rcut = []
     sh_pos = []
     cart_meta_rows = []
@@ -153,7 +154,6 @@ def build_species_gto(mol, eps=1e-7, margin_bohr=0.5):
         coeff_mat = np.asarray(mol._libcint_ctr_coeff(ib), dtype=np.float64) * SP_CART_FACTOR.get(l, 1.0)
         nc = (l + 1) * (l + 2) // 2
         ang0 = ANG_OFFSETS[l]
-        E_probe = np.exp(-r2_probe[:, None] * expn[None, :])
         pos = atom_coords[ia]
         for ic in range(nctr):
             c_col = coeff_mat[:, ic]
@@ -174,9 +174,9 @@ def build_species_gto(mol, eps=1e-7, margin_bohr=0.5):
                     ))
                 p1 = len(prim_rows)
                 sp_ranges.append((p0, p1))
-            y_probe = E_probe.dot(c_col)
-            rs = shell_rcut_bohr(y_probe, r_probe, eps=eps)
-            sh_rcut.append(rs + (margin_bohr * np.sqrt(float(l + 1)) if l > 0 else margin_bohr))
+                rs = shell_rcut_bohr(np.exp(-r2_probe[:, None] * expn[None, :]).dot(c_col), r_probe, eps=eps)
+                sp_rcut.append(rs + (margin_bohr * np.sqrt(float(l + 1)) if l > 0 else margin_bohr))
+            sh_rcut.append(sp_rcut[sp])
             sh_pos.append(pos)
             for k in range(nc):
                 cart_meta_rows.append((ia, sp, ang0 + k, 0))

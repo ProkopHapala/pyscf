@@ -604,7 +604,7 @@ def _build_nlcgrids(mf):
 
 
 def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
-                      df_storage=None, require_df_incore=False, df_build_mode=None, xc_eval=None, k_backend=None, keep_scf_kw=False):
+                      df_storage=None, require_df_incore=False, df_build_mode=None, xc_eval=None, k_backend=None, xc_coarse_level=None, keep_scf_kw=False):
     '''Configure mf and prepare invariant XC/DF state before SCF.
 
     With ``setup=True``, grids, GPU XC state, DF tensors, and GPU DF-J
@@ -618,6 +618,7 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
     ``xc_eval='cpu'`` overrides the profile: rho/vmat on GPU, functional by CPU
     libxc. Required for anything but PBE and its global hybrids (PBE0).
     ``k_backend``: exact exchange of hybrids on the GPU (2, density fitting, ``OpenCL/df_k.py``; 3, seminumerical, ``OpenCL/cosx.py``, faster for large molecules) or CPU (1); None takes the profile's choice.
+    ``xc_coarse_level``: grid level (e.g. 0) for XC and VV10 in the SCF cycles, corrected once or twice to ``mf.grids``, see ``OpenCL/two_grid.py``.
     ``keep_scf_kw``: leave conv_tol etc. of ``mf`` alone (used when rebuilding after ``mf.reset(mol)``).
     '''
     from pyscf.OpenCL.box_gemm import build_grids_gpu, can_build_grids_gpu
@@ -660,6 +661,8 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
         gpu_xc = setup_kw.pop('gpu_xc', 'auto')
         _ensure_splitk_tile_config(setup_kw)
         if xc_path == 'precomputed':
+            if xc_coarse_level is not None:
+                raise NotImplementedError('xc_coarse_level needs an on-the-fly profile')
             from pyscf.OpenCL.xc_grid import setup_precomputed_gto
             mf._xc_gpu_plan = setup_precomputed_gto(
                 mol, mf.grids, mf.xc, gpu_only=True, gpu_xc=gpu_xc, **setup_kw)
@@ -670,6 +673,12 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
                 mol, mf.grids, mf.xc, gpu_xc=gpu_xc, **setup_kw)
             if nlc or mf._xc_gpu_plan.nlc is not None:
                 mf._xc_gpu_plan.setup_nlc(mf.nlcgrids, (mf.xc if mf._numint.libxc.is_nlc(mf.xc) else mf.nlc) if nlc else None, **setup_kw)
+            if xc_coarse_level is not None:
+                from pyscf.OpenCL.two_grid import TwoGridXC, coarse_grids
+                g = coarse_grids(mf.grids, xc_coarse_level)
+                coarse = setup_xc_grid_gpu(mol, g, mf.xc, gpu_xc=gpu_xc, **setup_kw)
+                coarse.setup_nlc(g, (mf.xc if mf._numint.libxc.is_nlc(mf.xc) else mf.nlc) if nlc else None, **setup_kw)
+                mf._xc_gpu_plan = TwoGridXC(mf._xc_gpu_plan, coarse, mf.get_ovlp())
             mf._gpu_xc_path = 'onthefly'
         else:
             raise ValueError(f'profile {name!r}: xc_path={xc_path!r}')
@@ -687,7 +696,7 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
         kdf._k_plan = DFKPlan(kdf)  # uploads B
     mf._gpu_profile_name = name
     if setup:
-        mf._gpu_profile_args = dict(name=name, df_storage=df_storage, require_df_incore=require_df_incore, df_build_mode=df_build_mode, xc_eval=xc_eval, k_backend=k_backend)
+        mf._gpu_profile_args = dict(name=name, df_storage=df_storage, require_df_incore=require_df_incore, df_build_mode=df_build_mode, xc_eval=xc_eval, k_backend=k_backend, xc_coarse_level=xc_coarse_level)
     return mf
 
 

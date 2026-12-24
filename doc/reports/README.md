@@ -41,3 +41,6 @@ Living guides (cookbooks, path docs) stay in [`../`](../). Kernel design rules: 
 | 2026-12 | [2026-12-12-GTX1650-XC-bottleneck-analysis.md](2026-12-12-GTX1650-XC-bottleneck-analysis.md) | Same-grid fix of the 1650 benches; rho/vmat kernel anatomy; optimization idea list |
 | 2026-12 | [2026-12-12-GTX1650-XC-MD-optimization-report.md](2026-12-12-GTX1650-XC-MD-optimization-report.md) | **box_gemm / box_gemm_gto**: XC 550→47 ms on PTCDA (1650); grids 18×; MD step 4.4× vs old GPU / 11.1× vs CPU 4t |
 | 2026-12 | [2026-12-23-box-gemm-review.md](2026-12-23-box-gemm-review.md) | Review of box_gemm: re-measured timings, 7 defects + fixes, vmat block fusion + phi cache (PTCDA XC 50 -> 44 ms); J-only DF + overlapped setup; GPU XC, J and nuclear forces, density extrapolation, direct GPU J (PTCDA MD step 15.8 -> ~1.4 s) |
+| 2026-12 | [2026-12-24-GPU-hybrids-status.md](2026-12-24-GPU-hybrids-status.md) | **Overview**: what works for hybrids on the GPU, which settings, open issues, plans |
+| 2026-12 | [2026-12-24-two-grid-XC.md](2026-12-24-two-grid-XC.md) | XC + VV10 on a coarse grid with a fine grid correction: wB97M-V SCF 2.5x faster |
+| 2026-12 | [2026-12-24-COSX-GPU.md](2026-12-24-COSX-GPU.md) | Seminumerical exchange, SCF and forces: 7 rings PBE0 75 -> 29 s |

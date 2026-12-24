@@ -24,6 +24,7 @@ GPU offload of the RKS exchange–correlation grid integral (ρ projection → P
 | `pyscf/OpenCL/ao_hermite.py` — GPU Hermite AO setup | active | Optional pre-SCF AO materialization (`ao_proj='hermite_gpu'`) |
 | `pyscf/OpenCL/grid_screen.py` — atom tile screening | active | Rcut from Hermite tails; sparse pair atom lists |
 | `pyscf/OpenCL/df_jk.py` — RI J/K on GPU | active | Cycle J on device; `df_whiten_f32` + compact unpack **landed**; production still CPU `_cderi` + upload — wire resident B (`doc/reports/2026-07-SCF_setup_breakdown.md`) |
+| `pyscf/OpenCL/df_k.py`, `k_force.py`, `cosx.py`, `vv10.py`, `two_grid.py` — hybrids, VV10, two-grid XC | active | status and settings: `doc/reports/2026-12-24-GPU-hybrids-status.md` |
 | `pyscf/OpenCL/gpu_profiles.py` | active | profiles incl. `production_box_gemm[_gto[_exact]]` (current best) + `prepare_df_for_scf` / `with_df_build_threads`; how-to `doc/reports/DF_cderi_setup_and_hygiene.md` |
 | `pyscf/gto/moleintor.py` + `lib/gto/fill_nr_3c.c` — compact int3c | experimental | `getints3c_compact` / `GTOnr3c_compact_drv`; Schwarz `q_ij×q_aux`; not in `prepare_df_for_scf` yet |
 | `pyscf/df/df.py` — `DF.storage` | active | `'auto'\|'incore'\|'outcore'`; `describe_cderi()`; fail-loud incore |
@@ -63,8 +64,6 @@ GPU offload of the RKS exchange–correlation grid integral (ρ projection → P
 - **FP32 XC noise floor** ~1e-7 Ha on PTCDA-scale molecules — use `conv_tol≥1e-6` for GPU XC production; hybrid FP32-then-FP64-polish cycles proposed but not implemented (report §4 item 8)
 - **`DF.build` is now the dominant MD-step cost (~58% on PTCDA)** — aux-basis choice, Schwarz-screened compact int3c, GPU int3c2e are the open levers (report §4 item 1–3)
 - box_gemm vmat off-diagonal `(ib,jb)+(jb,ib)` fusion and Morton/Z-order grid sort untried (report §4 items 4–5)
-- XC limited to **LDA + GGA PBE / PBE0** on GPU eval path; other functionals fall back to CPU libxc (`xc_eval='cpu'`)
-
 - XC limited to **LDA + GGA PBE / PBE0** on GPU eval path; other functionals fall back to CPU libxc (`xc_eval='cpu'`)
 - **Functionals other than PBE/PBE0** use CPU libxc (`xc_eval='cpu'`); exact exchange (`OpenCL/df_k.py`), tau of meta-GGAs and VV10 (`OpenCL/vv10.py`) are on the GPU, see `doc/reports/2026-12-24-wB97M-V-GPU.md`
 - Large molecules (nao≈300+): precomp χ can exceed GPU memory; OTF path required

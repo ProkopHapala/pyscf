@@ -2,7 +2,7 @@
 
 Notes, architecture, and agent guidance for PySCF OpenCL DFT GPU work and CPU smallDFT.
 
-**Start here:** [`opencl_gpu_paths_cookbook.md`](opencl_gpu_paths_cookbook.md) (GPU path knobs) · [`smallDFT_cpu_path.md`](smallDFT_cpu_path.md) (CPU grid-parallel XC) · [`topical_audit.md`](topical_audit.md) (cross-topic status).
+**Start here:** [`reports/2026-12-24-GPU-hybrids-status.md`](reports/2026-12-24-GPU-hybrids-status.md) (GPU status, settings, open issues, plans) · [`opencl_gpu_paths_cookbook.md`](opencl_gpu_paths_cookbook.md) (GPU path knobs) · [`smallDFT_cpu_path.md`](smallDFT_cpu_path.md) (CPU grid-parallel XC) · [`topical_audit.md`](topical_audit.md) (cross-topic status).
 
 ## Layout
 

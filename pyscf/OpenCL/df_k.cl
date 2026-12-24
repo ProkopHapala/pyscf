@@ -25,6 +25,12 @@ __kernel void unpack_tril(__global const float *tril, __global float *full, int 
     full[((size_t)P * nao + m) * nao + n] = tril[(size_t)P * (nao * (nao + 1) / 2) + hi * (hi + 1) / 2 + lo];
 }
 
+// [P][k][n] -> out[P][n][k0+k], row length nk
+__kernel void swap12(__global const float *in, __global float *out, int no, int nk, int k0) {
+    const size_t n = get_global_id(0), k = get_global_id(1), P = get_global_id(2), nao = get_global_size(0);
+    out[(P * nao + n) * nk + k0 + k] = in[(P * no + k) * nao + n];
+}
+
 // X[r,i] = sum_n B[r,n] C[n,i],  r = P*nao+m < M,  i < N. One workgroup per tile (r, i).
 __kernel __attribute__((reqd_work_group_size(LSZ, 1, 1)))
 void df_x(__global const float *B, __global const float *C, __global float *X, int M, int nao, int N, __local float *As, __local float *Bs) {

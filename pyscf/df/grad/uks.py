@@ -49,7 +49,7 @@ def get_veff(ks_grad, mol=None, dm=None):
         de = plan.nr_uks_xc_force(dm) + df_rhf_grad.get_j_force(ks_grad, mol, dm[0]+dm[1], engine='auto')
         if hybrid:
             from pyscf.OpenCL.df_k import k_operators
-            de += df_rhf_grad.get_k_force(ks_grad, mol, dm, ops=k_operators(mf))
+            de += df_rhf_grad.get_k_force(ks_grad, mol, dm, ops=k_operators(mf), engine='auto')
         logger.timer(ks_grad, 'vxc + vj + vk forces', *t0)
         return lib.tag_array(numpy.zeros((2,3) + numpy.shape(dm)[1:]), exc1_grid=None, exc1_atom=de, aux=numpy.zeros((mol.natm, 3)))
 

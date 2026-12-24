@@ -58,7 +58,7 @@ def get_veff(ks_grad, mol=None, dm=None):
             de += df_rhf_grad.get_j_force(ks_grad, mol, dm, engine='gpu' if ks_grad._nuc_in_veff else 'auto', nuc=ks_grad._nuc_in_veff)
             if k_force:
                 from pyscf.OpenCL.df_k import k_operators
-                de += df_rhf_grad.get_k_force(ks_grad, mol, dm, ops=k_operators(mf))
+                de += df_rhf_grad.get_k_force(ks_grad, mol, dm, ops=k_operators(mf), engine='auto')
             veff = numpy.zeros((3,) + numpy.shape(dm))
         return lib.tag_array(veff, exc1_grid=None, exc1_atom=de, aux=aux)
 

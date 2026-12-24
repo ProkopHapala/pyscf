@@ -20,6 +20,7 @@ ap.add_argument('--func', default='PBE0', help='e.g. HSE06, CAMB3LYP, WB97X; any
 ap.add_argument('--conv_tol', type=float, default=1e-6)
 ap.add_argument('--xyz', default=None)
 ap.add_argument('--basis', default='def2svp')
+ap.add_argument('--nlc_grid', type=int, default=None, help='grid level of VV10, default --grid')
 ap.add_argument('--cpu', action='store_true')
 ap.add_argument('--conv_tol_grad', type=float, default=5e-5)
 ap.add_argument('--force', action='store_true')
@@ -37,7 +38,8 @@ def timed(obj, name, key):
 
 mol = gto.M(atom=a.xyz or f'{a.dir}/{a.rings}_ring{"s" * (a.rings > 1)}_state{a.state}.xyz', basis=a.basis, charge=a.charge, spin=a.charge % 2, verbose=3)
 mf = (dft.UKS if mol.spin else dft.RKS)(mol, xc=a.func).density_fit()
-mf.grids.level = mf.nlcgrids.level = a.grid
+mf.grids.level = a.grid
+mf.nlcgrids.level = a.grid if a.nlc_grid is None else a.nlc_grid
 t0 = time.perf_counter()
 if a.cpu:
     mf.initialize_grids(mol); mf.with_df.build()

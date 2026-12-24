@@ -424,13 +424,14 @@ def can_k_force(mf):
     return overlaps_cpu_j(mf)
 
 
-def get_k_force(mf_grad, mol=None, dm=None, cutoff=1e-10, ops=((1., 0.),)):
-    '''Force of the exchange energy  E = -w sum_s Tr(D_s K_s)  (w = 1/4 for one closed-shell dm, 1/2 for two spins), (natm,3), FP64.
+def get_k_force(mf_grad, mol=None, dm=None, cutoff=1e-10, ops=((1., 0.),), engine='cpu'):
+    '''Force of the exchange energy  E = -w sum_s Tr(D_s K_s)  (w = 1/4 for one closed-shell dm, 1/2 for two spins), (natm,3).
     ops: the interaction, ``df_k.k_operators(mf)`` for the exchange of the functional incl. its prefactor; default 1/r.
 
     With D_Pij = (P|Q)^-1 (Q|ij) between occupied orbitals (from the ``_cderi`` of the SCF):
         dE = -2w [ G_Pmn d(mn|P) - 1/2 M_PQ d(P|Q) ],   G_P = C D_P C^T,   M = D D^T
     so int3c2e_ip1 is screened and contracted on the fly; no (3,nao,nao) matrices and no int3c2e_ip2.
+    engine: 'gpu' for the first term by ``OpenCL/k_force.py`` (FP32, FP64 sums), 'auto' for the GPU if the molecule is large enough.
     '''
     from pyscf.OpenCL.df_k import occupied_orbitals, rsh_exchange_df
     if mol is None: mol = mf_grad.mol
@@ -444,6 +445,11 @@ def get_k_force(mf_grad, mol=None, dm=None, cutoff=1e-10, ops=((1., 0.),)):
     else:
         with_df = rsh_exchange_df(with_df, ops)  # contains the prefactors
         auxmol = with_df.auxmol
+    if engine == 'auto':
+        from pyscf.OpenCL.k_force import use_gpu
+        engine = 'gpu' if use_gpu(mol, auxmol) else 'cpu'
+    if engine == 'gpu':
+        from pyscf.OpenCL.df_k import k_plan
     metric, kind = with_df._factor_metric()
     _check_metric_factor(mol, with_df, metric, kind, ops)
     orb = []  # C_mi, D_Pij s_i s_j
@@ -453,15 +459,37 @@ def get_k_force(mf_grad, mol=None, dm=None, cutoff=1e-10, ops=((1., 0.),)):
         if no == 0:
             continue
         C = numpy.asarray(C, order='F')
-        B = numpy.vstack([_ao2mo.nr_e2(b, C, (0, no, 0, no), aosym='s2', mosym='s2') for b in with_df.loop()])
+        if engine == 'gpu':
+            B = k_plan(with_df).occ_pairs(C)
+        else:
+            B = numpy.vstack([_ao2mo.nr_e2(b, C, (0, no, 0, no), aosym='s2', mosym='s2') for b in with_df.loop()])
         D = scipy.linalg.solve_triangular(metric[0], B, lower=True, trans='T', overwrite_b=True, check_finite=False) if kind == 'cd' else lib.dot(metric.T, B)
         assert D.shape[0] == auxmol.nao
         i, j = numpy.tril_indices(no)
         if mf_grad.auxbasis_response:
             M = M + lib.dot(D * (numpy.where(i == j, 1., 2.) * s[i] * s[j]), D.T)
         orb.append((C, numpy.asarray(D * (s[i] * s[j]), order='C')))
+    if engine == 'gpu' and orb:
+        k_plan(with_df).bufs.clear()  # work buffers of K: make room, the next get_k allocates them again
     t1 = logger.timer_debug1(mf_grad, 'df K force: D_Pij', *t0)
 
+    if engine == 'gpu':
+        from pyscf.OpenCL.k_force import force_3c
+        de, dC = force_3c(mol, auxmol, [(C, lib.unpack_tril(D)) for C, D in orb], ops) * fac if orb else numpy.zeros((2, mol.natm, 3))
+        if mf_grad.auxbasis_response:
+            de = de + dC
+    else:
+        de = _k_force_3c_cpu(mf_grad, mol, auxmol, orb, ops, fac, cutoff)
+    if mf_grad.auxbasis_response and orb:
+        g = fac * numpy.einsum('xpq,pq->xp', sum(f * _int2c_omega(auxmol, 'int2c2e_ip1', w, aosym='s1') for f, w in ops), M)
+        de += numpy.array([g[:,p0:p1].sum(axis=1) for p0, p1 in auxmol.aoslice_by_atom()[:,2:]])
+    logger.timer_debug1(mf_grad, f'df K force: contraction ({engine})', *t1)
+    logger.timer(mf_grad, 'df K force', *t0)
+    return de
+
+
+def _k_force_3c_cpu(mf_grad, mol, auxmol, orb, ops, fac, cutoff):
+    '''fac * sum_Pmn G_Pmn d(mn|P)/dR, G_P = sum C D_P C^T, screened FP64 int3c2e_ip1.'''
     pmol = mol + auxmol
     nao, nbas = mol.nao, mol.nbas
     ao_loc = numpy.append(mol.ao_loc, nao + auxmol.ao_loc[1:]).astype(numpy.int32)
@@ -489,13 +517,7 @@ def get_k_force(mf_grad, mol=None, dm=None, cutoff=1e-10, ops=((1., 0.),)):
             libcgto.GTOdf_k_ip1_force(getattr(libcgto, ip1), ptr(de1), ptr(gamma), ptr(q), ptr(aux_q), ctypes.c_double(cutoff), ctypes.c_int(mf_grad.auxbasis_response),
                                       ctypes.c_int(nbas+b0), ctypes.c_int(nbas+b1), ctypes.c_int(nbas), ptr(ao_loc), cintopt, *atm_bas, ptr(env))
             de += f * de1
-    de = de[:mol.natm] + de[mol.natm:]
-    if mf_grad.auxbasis_response and orb:
-        g = fac * numpy.einsum('xpq,pq->xp', sum(f * _int2c_omega(auxmol, 'int2c2e_ip1', w, aosym='s1') for f, w in ops), M)
-        de += numpy.array([g[:,p0:p1].sum(axis=1) for p0, p1 in auxmol.aoslice_by_atom()[:,2:]])
-    logger.timer_debug1(mf_grad, 'df K force: contraction', *t1)
-    logger.timer(mf_grad, 'df K force', *t0)
-    return de
+    return de[:mol.natm] + de[mol.natm:]
 
 
 def _int3c_wrapper(mol, auxmol, intor, aosym):

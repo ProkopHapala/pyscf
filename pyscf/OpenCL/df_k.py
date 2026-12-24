@@ -76,7 +76,7 @@ class DFKPlan:
         self.block = min(block, self.naux, dev.max_mem_alloc_size // (4 * self.nao**2))
         if self.block < 1:
             raise MemoryError(f'GPU DF-K: nao={self.nao} too large for this device')
-        self.kern = {k: cl.Kernel(self.prg, k) for k in ('unpack_tril', 'df_x', 'df_xx', 'df_k_add')}
+        self.kern = {k: cl.Kernel(self.prg, k) for k in ('unpack_tril', 'swap12', 'df_x', 'df_xx', 'df_k_add')}
         self.bufs = {}
         nres = int(mem_frac * dev.global_mem_size / (4 * self.block * self.npair))  # resident blocks
         self.nblk = -(-self.naux // self.block)
@@ -159,6 +159,31 @@ class DFKPlan:
         return K.reshape(np.shape(dm))
 
 
+    def occ_pairs(self, C):
+        '''C^T B_P C for orbitals C (nao,no): lower triangles (naux, no(no+1)/2), FP32 on the device.'''
+        nao, no, q, k, i32 = self.nao, C.shape[1], self.queue, self.kern, np.int32
+        C = np.ascontiguousarray(C, dtype=np.float32)
+        TX, TY, RTX, RTY, TK = TILE_K
+        W, L = TX * RTX, TX * TY
+        loc = cl.LocalMemory(4 * W * TK), cl.LocalMemory(4 * W * TK)
+        nx = 4 * self.block * nao * no
+        if nx > self.ctx.devices[0].max_mem_alloc_size:
+            raise MemoryError(f'GPU DF-K: {no} orbitals do not fit; use a smaller df_k.BLOCK than {self.block}')
+        bC, bB, bX, bY = self._buf('C', C.nbytes), self._buf('B', 4 * self.block * nao**2), self._buf('X', nx), self._buf('Y', nx)
+        cl.enqueue_copy(q, bC, C)
+        out, p0 = np.empty((self.naux, no * (no + 1) // 2)), 0
+        for nP, tril in self._blocks():
+            host = np.empty((nP, no, no), dtype=np.float32)
+            k['unpack_tril'](q, (nao, nao, nP), None, tril, bB, i32(nP), i32(nao))
+            k['df_x'](q, (-(-nP * nao // W) * -(-no // W) * L,), (L,), bB, bC, bX, i32(nP * nao), i32(nao), i32(no), *loc)
+            k['swap12'](q, (no, nao, nP), None, bX, bY, i32(nao), i32(nao), i32(0))  # [P][m][i] -> [P][i][m]
+            k['df_x'](q, (-(-nP * no // W) * -(-no // W) * L,), (L,), bY, bC, bX, i32(nP * no), i32(nao), i32(no), *loc)
+            cl.enqueue_copy(q, host, bX)
+            out[p0:p0+nP] = lib.pack_tril(host.astype(np.float64))
+            p0 += nP
+        return out
+
+
 def k_operators(mf):
     '''Exact exchange of the functional of mf as an interaction sum_t f_t erf(w_t r)/r, w = 0 meaning 1/r: ((f, w), ...).'''
     omega, alpha, hyb = mf._numint.rsh_and_hybrid_coeff(mf.xc, spin=mf.mol.spin)
@@ -230,9 +255,13 @@ def overlaps_cpu_j(mf):
     return d._cderi is not None or (uses_gpu_rsh_k(mf) and (d._j_only is not None or d._j_direct is not None))
 
 
-def get_k(dfobj, dm):
-    '''K of ``dfobj`` (plan cached on it until ``reset()`` or a new `_cderi`).'''
+def k_plan(dfobj):
+    '''DFKPlan of ``dfobj``, cached on it until ``reset()`` or a new `_cderi`.'''
     plan = dfobj._k_plan
     if plan is None or plan.ctx is not get_ctx() or plan.cderi is not dfobj._cderi:
         plan = dfobj._k_plan = DFKPlan(dfobj)
-    return plan.get_k(dm)
+    return plan
+
+
+def get_k(dfobj, dm):
+    return k_plan(dfobj).get_k(dm)

@@ -27,6 +27,17 @@ Overview; numbers and derivations are in the linked reports. Machine: GTX 1650 (
 
 Compare energies only between runs with the same `k_backend`, `cosx_levels[-1]`, `grids.level` and `nlcgrids.level`.
 
+## Relaxation and barrier of malonaldehyde with `symmetric_barrier.py --gpu`
+
+| | barrier CPU | barrier GPU | time CPU | time GPU |
+|---|---|---|---|---|
+| PBE/def2-TZVP | 32.69 meV | 32.71 meV | 163 s | 11 s |
+| PBE0/def2-TZVP | 80.55 | 80.55 | (with Hessian) | 19 s |
+| PBE0/def2-SVP | 72.48 | 72.48 | 69 s | 8 s |
+
+Both minimum and barrier top are relaxed. CPU values are from `results/stage1/barriers.csv`; the load of the machine at that time is unknown, so the ratio is only a guide. GPU with 4 threads.
+PBE: 32 geometries, 5.7 SCF cycles on average (12 at the start, 4 at the end), SCF including setup 7.2 of 11.3 s: this is what a looser SCF in the first steps could reduce.
+
 ## Open issues
 
 - COSX and DF energies differ by 40-300 uHa; barriers agree to 0.1 meV.
@@ -41,7 +52,7 @@ Compare energies only between runs with the same `k_backend`, `cosx_levels[-1]`,
 
 ## Plans, in this order
 
-1. **GPU option in the barrier script** of SPAMMM/ERC2026 (`symmetric_barrier.py`), checked against the CPU barriers.
+1. ~~GPU option in the barrier script~~ **done**: `symmetric_barrier.py --gpu` in SPAMMM/ERC2026, results below. Next: the other scripts there, if needed (closed shell only so far).
 2. **Fewer SCF cycles**: 12 for malonaldehyde, 15-21 for the ribbons. Better first density, looser SCF during the first steps of a relaxation.
 3. **Shadow dynamics**, one SCF step per MD step: up to 1.5-1.9x (estimate) for MD of large hybrids, at most 1.1-1.5x for benzene. Inventory and plan: `../tasks/Shadow_dynamics.md`.
 4. Setup and forces, now the larger part of an MD step of a small molecule: reuse grids and buffers between geometries, nuclear attraction forces on the GPU for open shells (up to 0.8 s of 3.6 s for 7 rings), fine grid XC force.

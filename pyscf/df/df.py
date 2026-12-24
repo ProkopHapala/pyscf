@@ -117,7 +117,7 @@ class DF(lib.StreamObject):
     _compatible_format = getattr(__config__, 'df_df_DF_compatible_format', False)
     _dataname = 'j3c'
 
-    _keys = {'mol', 'auxmol', 'backend', 'k_backend', 'storage'}
+    _keys = {'mol', 'auxmol', 'backend', 'k_backend', 'cosx_levels', 'storage'}
 
     def __init__(self, mol, auxbasis=None):
         self.mol = mol
@@ -140,7 +140,8 @@ class DF(lib.StreamObject):
         self._j_direct = None  # from build_j_direct()
         self._rsh_df = {}  # Range separated Coulomb DF objects
         self.backend = 1  # 1=CPU, 2=GPU(OpenCL), 3=both(compare)
-        self.k_backend = 1  # with backend=1: K on the CPU (1) or from occupied orbitals on the GPU (2), OpenCL/df_k.py
+        self.k_backend = 1  # with backend=1: K on the CPU (1) or from occupied orbitals on the GPU (2), OpenCL/df_k.py, or seminumerical on the GPU (3), OpenCL/cosx.py
+        self.cosx_levels = None  # sgx grid levels of k_backend 3: (first SCF cycles, final), None = cosx.LEVELS
         self._k_plan = None
         self._k_df = None  # tensor of the combined operator of a range-separated hybrid, OpenCL/df_k.py:RSHExchangeDF
 

@@ -15,13 +15,15 @@ from pyscf.OpenCL.xc_grid import XCGridPlan
 ap = argparse.ArgumentParser()
 ap.add_argument('--mol', default='PTCDA'); ap.add_argument('--basis', default='6-31g'); ap.add_argument('--steps', type=int, default=15); ap.add_argument('--dt-fs', type=float, default=1.)
 ap.add_argument('--T', type=float, default=300.); ap.add_argument('--df', help='df_build_mode, e.g. j_only or j_direct'); ap.add_argument('--old', action='store_true'); ap.add_argument('--tolg', type=float); ap.add_argument('--vmat-eps', type=float, help='XCGridPlan.vmat_inc_eps, 0 = full vmat every cycle'); ap.add_argument('--save', help='npy file for E_tot per step'); ap.add_argument('--profile', default='production_box_gemm_gto')
+ap.add_argument('--xc', default='PBE'); ap.add_argument('--k', type=int, default=2, help='exchange of hybrids: 2 density fitting, 3 COSX'); ap.add_argument('--levels', type=int, nargs=2, help='COSX grid levels, default cosx.LEVELS')
 a = ap.parse_args()
 if a.vmat_eps is not None:
     XCGridPlan.vmat_inc_eps = a.vmat_eps
 mol = gto.M(atom=read_xyz(a.mol), basis=a.basis, verbose=0)
-mf = dft.RKS(mol, xc='PBE').density_fit()
+mf = dft.RKS(mol, xc=a.xc).density_fit()
+mf.with_df.cosx_levels = a.levels
 mf.grids.level = 2
-apply_gpu_profile(mf, a.profile, df_build_mode=a.df)
+apply_gpu_profile(mf, a.profile, df_build_mode=a.df, k_backend=a.k)
 if a.old:
     mf.conv_tol, mf.conv_tol_grad, mf.conv_check, mf.dm_extrapolation = 1e-6, 1e-5, True, 0
 # own generator: runs that differ only in SCF settings must start from identical velocities
@@ -47,7 +49,7 @@ r = np.array(rows, dtype=float)
 w = r[8:]
 x = np.arange(len(w)) * a.dt_fs
 fit = np.polyfit(x, w[:, 2], 1)
-print(f'{a.mol} {a.basis} {"old" if a.old else "new"}: cycles {r[:, 1].astype(int).tolist()}')
+print(f'{a.mol} {a.basis} {a.xc} K{a.k} {"old" if a.old else "new"}: cycles {r[:, 1].astype(int).tolist()}')
 print(f'== steps 8+: {np.median(w[:, 0])*1e3:.0f} ms/step, {w[:, 1].mean():.1f} cycles, converged {bool(r[:, 4].all())} | E_tot drift {fit[0]*1e3/mol.natm*1e6:+.2f} uHa/atom/ps, fluctuation {(w[:, 2] - np.polyval(fit, x)).std()*1e6:.1f} uHa (E_kin {w[:, 3].mean()*1e3:.1f} mHa)', flush=True)
 if a.save:
     np.save(a.save, r[:, 2])

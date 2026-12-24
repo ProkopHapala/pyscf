@@ -235,15 +235,19 @@ def rsh_exchange_df(dfobj, ops):
 
 def uses_gpu_k(mf):
     dfobj = getattr(mf, 'with_df', None)
-    return dfobj is not None and getattr(dfobj, 'k_backend', 1) == 2 and dfobj.backend == 1 and not mf.only_dfj
+    return dfobj is not None and getattr(dfobj, 'k_backend', 1) in (2, 3) and dfobj.backend == 1 and not mf.only_dfj
 
 
 def uses_gpu_rsh_k(mf):
-    return uses_gpu_k(mf) and mf._numint.rsh_and_hybrid_coeff(mf.xc, spin=mf.mol.spin)[0] != 0
+    '''K comes from get_k_rsh() with all prefactors and without `_cderi`: range-separated hybrids, and every hybrid with COSX.'''
+    return uses_gpu_k(mf) and (mf.with_df.k_backend == 3 or mf._numint.rsh_and_hybrid_coeff(mf.xc, spin=mf.mol.spin)[0] != 0)
 
 
 def get_k_rsh(mf, dm):
     '''hyb K_full + (alpha-hyb) K_LR of the functional of mf.'''
+    if mf.with_df.k_backend == 3:
+        from .cosx import cosx_plan
+        return cosx_plan(mf).get_k(dm)
     return get_k(rsh_exchange_df(mf.with_df, k_operators(mf)), dm)
 
 
@@ -258,7 +262,7 @@ def overlaps_cpu_j(mf):
 def k_plan(dfobj):
     '''DFKPlan of ``dfobj``, cached on it until ``reset()`` or a new `_cderi`.'''
     plan = dfobj._k_plan
-    if plan is None or plan.ctx is not get_ctx() or plan.cderi is not dfobj._cderi:
+    if not isinstance(plan, DFKPlan) or plan.ctx is not get_ctx() or plan.cderi is not dfobj._cderi:
         plan = dfobj._k_plan = DFKPlan(dfobj)
     return plan
 

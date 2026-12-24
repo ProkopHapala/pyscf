@@ -419,7 +419,7 @@ def _check_metric_factor(mol, with_df, metric, kind, ops):
 
 
 def can_k_force(mf):
-    '''get_k_force() replaces the K part of get_jk(): SCF with GPU exchange (``with_df.k_backend == 2``).'''
+    '''get_k_force() replaces the K part of get_jk(): SCF with GPU exchange (``with_df.k_backend`` 2 or 3).'''
     from pyscf.OpenCL.df_k import overlaps_cpu_j
     return overlaps_cpu_j(mf)
 
@@ -433,7 +433,15 @@ def get_k_force(mf_grad, mol=None, dm=None, cutoff=1e-10, ops=((1., 0.),), engin
     so int3c2e_ip1 is screened and contracted on the fly; no (3,nao,nao) matrices and no int3c2e_ip2.
     engine: 'gpu' for the first term by ``OpenCL/k_force.py`` (FP32, FP64 sums), 'auto' for the GPU if the molecule is large enough.
     '''
-    from pyscf.OpenCL.df_k import occupied_orbitals, rsh_exchange_df
+    from pyscf.OpenCL.df_k import occupied_orbitals, rsh_exchange_df, k_operators
+    if mf_grad.base.with_df.k_backend == 3:  # seminumerical exchange
+        from pyscf.OpenCL.cosx import cosx_plan
+        if tuple(ops) != k_operators(mf_grad.base):
+            raise NotImplementedError(f'COSX force: operators {ops} are not those of the functional')
+        t0 = (logger.process_clock(), logger.perf_counter())
+        de = cosx_plan(mf_grad.base).force(mf_grad.base.make_rdm1() if dm is None else dm)
+        logger.timer(mf_grad, 'COSX K force', *t0)
+        return de
     if mol is None: mol = mf_grad.mol
     if dm is None: dm = mf_grad.base.make_rdm1()
     t0 = (logger.process_clock(), logger.perf_counter())

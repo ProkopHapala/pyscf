@@ -14,7 +14,7 @@ ap.add_argument('--rings', type=int, default=3)
 ap.add_argument('--state', default='A')
 ap.add_argument('--charge', type=int, default=-1)
 ap.add_argument('--grid', type=int, default=1)
-ap.add_argument('--k', choices=('gpu', 'cpu'), default='gpu')
+ap.add_argument('--k', choices=('gpu', 'cosx', 'cpu'), default='gpu', help='gpu: density fitting, cosx: seminumerical (OpenCL/cosx.py)')
 ap.add_argument('--xc', choices=('gpu', 'cpu'), default='gpu')
 ap.add_argument('--func', default='PBE0', help='e.g. HSE06, CAMB3LYP, WB97X; anything but PBE0 needs --xc cpu')
 ap.add_argument('--conv_tol', type=float, default=1e-6)
@@ -44,7 +44,7 @@ t0 = time.perf_counter()
 if a.cpu:
     mf.initialize_grids(mol); mf.with_df.build()
 else:
-    apply_gpu_profile(mf, 'production_box_gemm_gto', k_backend=2 if a.k == 'gpu' else 1, xc_eval=a.xc)
+    apply_gpu_profile(mf, 'production_box_gemm_gto', k_backend={'gpu': 2, 'cosx': 3, 'cpu': 1}[a.k], xc_eval=a.xc)
 mf.conv_tol, mf.conv_tol_grad, mf.conv_check = a.conv_tol, a.conv_tol_grad, False
 t1 = time.perf_counter()
 if a.cpu:
@@ -54,7 +54,7 @@ if a.cpu:
 else:
     for n in ('nr_uks_hermite_onthefly', 'nr_rks_hermite_onthefly'):
         timed(mf._xc_gpu_plan, n, 'XC (with VV10)')
-if a.k == 'gpu' and not a.cpu and mf._numint.libxc.is_hybrid_xc(a.func):
+if a.k != 'cpu' and not a.cpu and mf._numint.libxc.is_hybrid_xc(a.func):
     timed((mf.with_df._k_df or mf.with_df)._k_plan, 'get_k', 'K (GPU)')
 timed(mf, 'get_j', 'J (CPU, overlapped)')
 timed(mf, 'get_jk', 'get_jk, all calls')

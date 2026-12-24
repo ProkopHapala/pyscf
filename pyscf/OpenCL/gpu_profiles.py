@@ -528,7 +528,7 @@ def prepare_df_for_scf(mf, storage=None, require_incore=False, build_threads=Non
         if dfobj.backend & 2:
             mf._gpu_df_jk_plan = prepare_df_jk_plan(
                 dfobj, mf.mol.nao_nr(), build_mode='full')
-    if uses_gpu_rsh_k(mf):  # K has its own tensor, J above needs none
+    if uses_gpu_rsh_k(mf) and dfobj.k_backend == 2:  # K has its own tensor, J above needs none
         with with_df_build_threads(build_threads):
             rsh_exchange_df(dfobj, k_operators(mf))
     mf._df_prepared = True
@@ -617,7 +617,7 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
     ``compact_gpu``. Profile key ``df_build_mode`` is used when this arg is None.
     ``xc_eval='cpu'`` overrides the profile: rho/vmat on GPU, functional by CPU
     libxc. Required for anything but PBE and its global hybrids (PBE0).
-    ``k_backend``: exact exchange of hybrids on the GPU (2, ``OpenCL/df_k.py``) or CPU (1); None takes the profile's choice.
+    ``k_backend``: exact exchange of hybrids on the GPU (2, density fitting, ``OpenCL/df_k.py``; 3, seminumerical, ``OpenCL/cosx.py``, faster for large molecules) or CPU (1); None takes the profile's choice.
     ``keep_scf_kw``: leave conv_tol etc. of ``mf`` alone (used when rebuilding after ``mf.reset(mol)``).
     '''
     from pyscf.OpenCL.box_gemm import build_grids_gpu, can_build_grids_gpu
@@ -637,9 +637,9 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
         mf.with_df.backend = df_backend
     k = k_backend if k_backend is not None else prof.get('k_backend', 1)
     dfobj = mf.__dict__.get('with_df')
-    gpu_k = k == 2 and dfobj is not None and dfobj.backend == 1 and not mf.only_dfj and mf._numint.libxc.is_hybrid_xc(mf.xc)
+    gpu_k = k in (2, 3) and dfobj is not None and dfobj.backend == 1 and not mf.only_dfj and mf._numint.libxc.is_hybrid_xc(mf.xc)
     if dfobj is not None:
-        dfobj.k_backend = 2 if gpu_k else 1
+        dfobj.k_backend = k if gpu_k else 1
     xc_path = prof.get('xc_path')
     df_job = None
     if setup and mode in J_MODES:  # CPU integrals (GIL released in libcint) overlap with GPU grid + XC setup below
@@ -678,7 +678,10 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
     elif setup:
         prepare_df_for_scf(mf, storage=df_storage, require_incore=require_df_incore,
                            build_mode=mode)
-    if setup and gpu_k:
+    if setup and gpu_k and k == 3:
+        from pyscf.OpenCL.cosx import cosx_plan
+        cosx_plan(mf)
+    elif setup and gpu_k:
         from pyscf.OpenCL.df_k import DFKPlan, uses_gpu_rsh_k
         kdf = dfobj._k_df if uses_gpu_rsh_k(mf) else dfobj
         kdf._k_plan = DFKPlan(kdf)  # uploads B

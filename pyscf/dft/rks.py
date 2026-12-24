@@ -45,7 +45,7 @@ def _get_j_overlap_pool():
 
 
 def _hybrid_overlaps_j(ks):
-    if getattr(getattr(ks, 'with_df', None), 'k_backend', 1) != 2:
+    if getattr(getattr(ks, 'with_df', None), 'k_backend', 1) not in (2, 3):
         return False
     from pyscf.OpenCL.df_k import overlaps_cpu_j
     return overlaps_cpu_j(ks)
@@ -62,7 +62,7 @@ def _gpu_nlc(ks):
 
 
 def _gpu_rsh_k(ks):
-    if getattr(getattr(ks, 'with_df', None), 'k_backend', 1) != 2:
+    if getattr(getattr(ks, 'with_df', None), 'k_backend', 1) not in (2, 3):
         return False
     from pyscf.OpenCL.df_k import uses_gpu_rsh_k
     return uses_gpu_rsh_k(ks)
@@ -204,7 +204,7 @@ def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
         vxc += vj
     else:
         omega, alpha, hyb = ni.rsh_and_hybrid_coeff(ks.xc, spin=mol.spin)
-        if omega != 0 and _gpu_rsh_k(ks):
+        if _gpu_rsh_k(ks):  # all prefactors included
             from pyscf.OpenCL.df_k import get_k_rsh
             vk = get_k_rsh(ks, _dm)
             vj = ks.get_j(mol, _dm, hermi) if j_future is None else j_future.result()

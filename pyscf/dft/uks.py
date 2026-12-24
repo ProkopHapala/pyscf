@@ -102,7 +102,7 @@ def get_veff(ks, mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1):
         vxc += vj
     else:
         omega, alpha, hyb = ni.rsh_and_hybrid_coeff(ks.xc, spin=mol.spin)
-        if omega != 0 and rks._gpu_rsh_k(ks):
+        if rks._gpu_rsh_k(ks):  # all prefactors included
             from pyscf.OpenCL.df_k import get_k_rsh
             vk = get_k_rsh(ks, _dm)
             if j_future is None:

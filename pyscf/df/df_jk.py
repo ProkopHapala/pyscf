@@ -295,6 +295,8 @@ def get_jk(dfobj, dm, hermi=0, with_j=True, with_k=True, direct_scf_tol=1e-13):
             dfobj._gpu_df_j_warned = True
         from pyscf.OpenCL.df_jk import df_jk_gpu
         vj_gpu, vk_gpu = df_jk_gpu(dfobj, dm, hermi, with_j, with_k)
+    if with_k and getattr(dfobj, 'k_backend', 1) == 3:
+        raise NotImplementedError('with_df.k_backend = 3 (COSX) gives K only within the SCF and gradients of hybrid functionals (OpenCL/cosx.py); set it to 1 or 2')
     if backend == 1 and with_k and getattr(dfobj, 'k_backend', 1) == 2:
         from pyscf.OpenCL.df_k import get_k as get_k_gpu
         vk = get_k_gpu(dfobj, dm)

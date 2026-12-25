@@ -8,6 +8,7 @@ from pyscf.gto.eval_gto import BLKSIZE, NBINS, CUTOFF
 
 from .gpu_timing import profile_kernel, profile_call, event_elapsed_s
 from . import get_ctx, get_queue, get_prg, round_up, get_device_mem_info
+from . import wb97
 from .tile_config import get_active_tile_config
 from .radial_hermite import mol_c2s
 from .buffers import CLBuffer
@@ -95,8 +96,10 @@ def _resolve_xc_eval(xc_eval, gpu_xc, xc_code, xctype):
     prec = 'pbe_f32' if gpu_xc in (None, 'auto') else gpu_xc
     if prec not in ('pbe_f32', 'pbe_f64'):
         raise ValueError(f"gpu_xc={gpu_xc!r}; use auto, pbe_f32, pbe_f64, or cpu/libxc for debug")
+    if wb97.func_id(xc_code) is not None:
+        return 'cpu', None  # buffers of the libxc path, but the functional runs on the GPU in FP64: XCGridPlan._xc_wb97_gpu
     if xctype != 'GGA' or _pbe_x_scale(xc_code) is None:
-        raise ValueError(f"xc_eval='gpu' requires PBE or a global PBE hybrid such as PBE0 (xc_code={xc_code!r}); use xc_eval='cpu'")
+        raise ValueError(f"xc_eval='gpu' requires PBE, a global PBE hybrid such as PBE0, or a functional of the wB97 family (xc_code={xc_code!r}); use xc_eval='cpu'")
     return 'gpu', prec
 
 
@@ -805,6 +808,7 @@ class XCGridPlan:
             buf_aow_full = cl.Buffer(self.ctx, mf.READ_WRITE, ngrids * nao * FBYTES)
         # Fail fast: non-PBE functionals need an explicit xc_eval='cpu' (used to fall back to CPU libxc silently)
         xc_eval_mode, xc_gpu_prec = _resolve_xc_eval(xc_eval, gpu_xc, self.xc_code, self.xctype)
+        self.xc_wb97 = xc_eval == 'gpu' and gpu_xc not in ('cpu', 'libxc') and wb97.func_id(self.xc_code) is not None
         buf_exc = buf_vrho = buf_vsigma = buf_rho64 = buf_wv64 = None
         exc_host = rho64_host = wv64_host = None
         xc_extra = {}
@@ -947,8 +951,11 @@ class XCGridPlan:
         return out['nelec'], out['excsum']
 
     def _eval_xc_host(self, rho, spin=0):
-        '''Energy per electron and potential in FP64 from rho ([2,] nvar, ngrids): libxc on the CPU + VV10 if it shares this grid.'''
-        exc, vxc = (0., 0.) if self.nlc_only else self.ni.eval_xc_eff(self.xc_code, rho, deriv=1, xctype=self.xctype, spin=spin)[:2]
+        '''Energy per electron and potential in FP64 from rho ([2,] nvar, ngrids): libxc on the CPU (wB97 family with xc_eval='gpu': on the GPU, wb97.py) + VV10 if it shares this grid.'''
+        if self.xc_wb97 and not self.nlc_only:
+            exc, vxc = wb97.eval_xc_eff(self.queue, self.xc_code, rho, spin)
+        else:
+            exc, vxc = (0., 0.) if self.nlc_only else self.ni.eval_xc_eff(self.xc_code, rho, deriv=1, xctype=self.xctype, spin=spin)[:2]
         if self.nlc is not None and self._nlc_plan is None:
             from .vv10 import exc_vxc
             e, v = exc_vxc(rho[:4] if spin == 0 else rho[:, :4].sum(axis=0), self.grids.coords, self.grids.weights, self.nlc[1])
@@ -991,7 +998,20 @@ class XCGridPlan:
     def _xc_after_rho(self, st, ngrids, xctype, timing=None):
         if st.get('xc_eval_mode') == 'gpu' and xctype == 'GGA' and st.get('xc_gpu_prec'):
             return self._xc_pbe_gpu(st, ngrids, timing=timing)
+        if self._wb97_on_buffers():
+            return self._xc_wb97_gpu([st['buf_rho']], st['buf_weight64'], [st['buf_wv']], None, timing)
         return self._xc_libxc_cpu(st, ngrids, xctype, timing=timing)
+
+    def _wb97_on_buffers(self):
+        '''The density stays on the GPU, unless VV10 on the same grid needs it on the host.'''
+        if self.xc_wb97 and self.ni.omega is not None:
+            raise NotImplementedError("wB97 on the GPU with another omega: use xc_eval='cpu'")
+        return self.xc_wb97 and not self.nlc_only and (self.nlc is None or self._nlc_plan is not None)
+
+    def _xc_wb97_gpu(self, rho, weight64, wv, buf_rho, timing=None):
+        out = []
+        profile_call(self.queue, lambda: out.extend(wb97.eval_buffers(self.queue, self.xc_code, rho, weight64, wv, buf_rho or rho[0], self.ngrids)), timing, 'gpu_xc_pbe', 'gpu_xc_pbe_cl')
+        return tuple(out)
 
     def _nr_rks_precomputed_cpu_sparse(self, dm, profile=False):
         from pyscf.dft.numint import _dot_ao_ao_sparse, _scale_ao_sparse, _sparse_enough
@@ -1547,6 +1567,7 @@ class XCGridPlan:
         buf_weight64 = cl.Buffer(self.ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, ngrids * dbytes, self.grids.weights)
         # Fail fast: non-PBE functionals need an explicit xc_eval='cpu' (used to fall back to CPU libxc silently)
         xc_eval_mode, xc_gpu_prec = _resolve_xc_eval(xc_eval, gpu_xc, self.xc_code, self.xctype)
+        self.xc_wb97 = xc_eval == 'gpu' and gpu_xc not in ('cpu', 'libxc') and wb97.func_id(self.xc_code) is not None
         xc_gpu_bufs = _alloc_xc_gpu_bufs(self.ctx, ngrids, xc_gpu_prec) if xc_eval_mode == 'gpu' else {}
         if rho_mode in _BOX_MODES:
             box_bufs['buf_box_phi'] = cl.Buffer(self.ctx, mf.READ_WRITE, max(phi_bytes, fbytes))
@@ -1717,6 +1738,7 @@ class XCGridPlan:
 
     _nlc_plan = None
     nlc_only = False
+    xc_wb97 = False  # functional by wb97.py
     _wv_dm = None  # FP32 density matrix that the weighted potential on the device (buf_wv, for UKS buf_wv_s) belongs to; None: unknown
 
     def _has_wv(self, dm32):
@@ -1856,6 +1878,10 @@ class XCGridPlan:
             profile_call(self.queue, _xc, timing, 'gpu_xc_pbe', 'gpu_xc_pbe_cl')
             self._wv_dm = dm32.copy()
             return tuple(out)
+        if self._wb97_on_buffers():
+            out = self._xc_wb97_gpu(ot['buf_rho_s'], ot['buf_weight64'], ot['buf_wv_s'], ot['buf_rho'], timing)
+            self._wv_dm = dm32.copy()
+            return out
         t0 = _time.perf_counter()
         rho32 = np.empty((2, self.nvar, ngrids), dtype=np.float32)
         for s in range(2):

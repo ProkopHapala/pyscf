@@ -8,7 +8,7 @@ timestamp: 2026-12-24
 
 # Shadow dynamics: one SCF step per geometry
 
-Status: **in the library for relaxation**, `pyscf/scf/shadow.py:ShadowScanner(mf)` (RKS/RHF and UKS/UHF, CPU and GPU, tests `tests/test_shadow.py`): `e, de = scan(mol)` with about one SCF cycle per geometry, `scan(mol, max_residual=1e-4)` for final energies. 2.6-3.3x fewer Fock builds than BFGS with converged SCF; PTCDA wB97X 2x faster, same minimum (`MD_step_plan.md`). MD not tested. The prototype `expamples_prokop/shadow_relax.py` uses the library class and adds the second Fock build and the finite difference test.
+Status: **in the library for relaxation**, `pyscf/scf/shadow.py:ShadowScanner(mf)` (RKS/RHF and UKS/UHF, CPU and GPU, tests `tests/test_shadow.py`): `e, de = scan(mol)` with about one SCF cycle per geometry, `scan(mol, max_residual=1e-4)` for final energies. 2.6-3.3x fewer Fock builds than BFGS with converged SCF; PTCDA wB97X 2x faster, same minimum (`MD_step_plan.md`). **MD:** `ShadowMD(mf)` in the same file, see "MD" below. The prototype `expamples_prokop/shadow_relax.py` uses the library class and adds the second Fock build and the finite difference test.
 
 ## Idea
 
@@ -63,6 +63,25 @@ What decided it:
 - Predict from 1-2 previous densities, not 6: weights up to 130 amplify the errors of unconverged densities.
 - First SCF with Fock DIIS (CDIIS). DIIS of the density did not converge for PBE.
 
+## MD (measured 2026-12-25)
+
+NVE, start 300 K (falls to about half by equipartition), 0.5 fs, def2-SVP, grid 2, same start velocities. Benzene:
+
+| | fs | ms per step | drift, meV/atom/ps | rms of E_tot, uHa |
+|---|---|---|---|---|
+| PBE0, converged (`conv_tol_grad` 1e-5) | 100 | 231 | -0.3 | 30 |
+| PBE0, `ShadowScanner` (relaxation class) | 100 | 193 | **-46** | 39 |
+| the same + second Fock build | 100 | 208 | -50 | 37 |
+| PBE0, `ShadowMD` | 200 | 203 | -0.03 | 42 |
+| wB97X COSX, converged | 100 | 317 | -1.2 | 29 |
+| wB97X COSX, `ShadowMD` | 100 | 217 | -1.8 | 69 |
+| the same, `cosx_carry = 0.1` | 100 | 155 | -1.7 | 69 |
+
+- The drift comes from carrying the density in a way that is not time-reversible, not from the missing second Fock build. `ShadowMD` uses the propagation of "Idea" above with 6 coefficients and K = 0.4 (scalar).
+- The multisecant kernel of the relaxation is **unstable** in this propagation (E_tot explodes within 100 steps). 4 coefficients (alpha 0.15) drift by -39 meV/atom/ps, 8 are as good as 6. K = 0.15-0.25 is stable with a 3-4x larger residual.
+- PTCDA wB97X, `cosx_carry = 0.1`, 30 fs: 1.57 s per step, E_tot within -0.40/+0.19 mHa (E_kin 39 mHa), residual constant at 1-2e-2, no visible drift; too short for a number.
+- Not tested: more than 200 fs, radicals except H2O+ (75 fs), time steps other than 0.5 fs, small gaps. Drifts below ~1 meV/atom/ps are not resolved in runs this short.
+
 ## Why forces cost more than in DFTB or GPAW
 
 Benzene/def2-SVP, grid 2, one force, ms: PBE 53 (Coulomb + nuclei 34, XC 16); PBE0 79 (33, XC 10, exchange 23); wB97M-V 173 (35, XC 98, exchange 27).
@@ -113,7 +132,7 @@ With P = S^1/2 D S^1/2 (Loewdin) held fixed and D_in = S^-1/2 P S^-1/2:
 ## Plan
 
 1. CPU prototype, H2O, FP64: force = -dE/dR by finite differences at an unconverged density. Accept: error falls with the square of the residual.
-2. NVE of H2O and benzene against converged MD. Accept: drift not above 3x that of the reference, residual flat. ~1 ps is needed; ask the user before that run.
+2. NVE of benzene against converged MD: done over 100-200 fs, accepted. ~1 ps still to do; ask the user before that run.
 3. Go / no-go: measure the split above for a molecule of 3-7 rings (ask first). Continue only if the bound is above 1.5x.
 4. GPU path in the scanner: `mf.nuc_grad_method().as_scanner()`, opt-in.
 5. Relaxation: done, in the library, also open shells.

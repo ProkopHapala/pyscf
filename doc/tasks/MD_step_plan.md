@@ -46,6 +46,10 @@ wB97X/def2-SVP, grid 2, BFGS, fmax 0.01 eV/A, from `data/xyz/PTCDA.xyz`; cooling
 
 **Open: one run with converged SCF stopped at geometry 21 with "LinAlgError: Singular matrix".** The traceback was lost and it did not happen again (the same run again, 23 geometries; 35 PTCDA and 188 benzene geometries with small steps). Found on the way and fixed: the density extrapolation failed if all geometries so far are identical; that cannot be the cause at geometry 21. The COSX overlap fit was well conditioned in 280 grids; it now checks its GPU result and raises a clear error.
 
+## Now (2026-12-25, evening)
+
+PTCDA wB97X/def2-SVP, one cycle per geometry, `cosx_carry = 0.1`: **1.44-1.57 s per step** (relaxation and MD). GPU kernels take ~1.0 s of it: exchange 0.50 (SCF 0.24, force 0.26), Coulomb 0.27, XC 0.20. Host work of ~0.5 s is spread over many parts of 20-50 ms. Below 1 s needs faster exchange and Coulomb kernels or a faster GPU, not more tuning of the host.
+
 ## Steps, by priority
 
 Gains are estimates from the table. With one cycle per geometry the gains of 1, 3 and 4 shrink to a fraction, so the order is checked with the profiler after every step.
@@ -53,8 +57,9 @@ Gains are estimates from the table. With one cycle per geometry the gains of 1, 
 1. **Orbital update instead of diagonalization: done 2026-12-25**, on the CPU in FP64 (`pyscf/scf/orbital_update.py`, `mf.orbital_update`, on in the box profiles for scanners; tests `tests/test_orbital_update.py`). The occupied-empty block of the Fock matrix is removed by iteration, to 1e-9, so the density is that of a diagonalization (1e-11), not an approximation. No GPU: only products with the occupied orbitals are needed, 0.4 ms each for PTCDA. The overlap matrix is also diagonalized once per geometry instead of twice, and the products of the density extrapolation are threaded.
    PTCDA PBE, alternating runs in one process, busy machine: orbitals + overlap 239 -> 126 ms per step (117 with `orbital_update = 2`), step 1426 -> 1337 ms, same cycles, max |dF| 1e-6. Benzene: 7.3 -> 6.3 ms.
    `orbital_update = 1` (default of the profiles) makes the empty orbitals canonical at the end of every geometry; 2 leaves them approximate, enough for MD and relaxation, not for a Hessian or response. Not for ROHF.
-2. **One SCF cycle per geometry: relaxation done 2026-12-25**, `pyscf/scf/shadow.py`, results above; the library version repeated the PTCDA relaxation with the same path (58.9 s on a busier machine). Open: MD (energy drift of a short NVE run of benzene).
-3. **wB97X functional on the GPU**, as PBE already. Up to 0.25 s now. Check: energy density and potential against libxc, also at small densities (FP32).
+2. **One SCF cycle per geometry: relaxation done 2026-12-25**, `pyscf/scf/shadow.py`, results above; the library version repeated the PTCDA relaxation with the same path (58.9 s on a busier machine). MD done as well: `ShadowMD`, see `Shadow_dynamics.md`.
+3. **wB97X functional on the GPU: done 2026-12-25**, whole wB97 family, closed and open shells, FP64, derivatives by dual numbers (`pyscf/OpenCL/wb97.cl`); agrees with libxc to 1e-9 for densities 1e-9..1e3. Used by default, `xc_eval='cpu'` gives libxc.
+   Alternating runs, fastest step: benzene 183 -> 163 ms, open shell 254 -> 214 ms, PTCDA converged 2289 -> 2245 ms, PTCDA one-cycle 1463 -> 1438 ms (within the noise). Less than the 0.25 s expected: probably because the GPU does the Coulomb part while the CPU evaluates the functional, so most of that time was hidden.
 4. **Coulomb preparation.** Density to primitives and back on the GPU (0.18 s in 7 cycles); pair densities of the forces in C (0.07 s). Check: existing J tests.
 5. **K force and first K of a geometry: done 2026-12-25 as an option**, `mf.with_df.cosx_carry = 0.1` (Bohr, set before `apply_gpu_profile`; off by default). K and its force are computed on the medium grid (level 1, 52k points for PTCDA instead of 115k), and the difference to the final grid is taken from an earlier geometry while no atom has moved more than `cosx_carry` since. After that both grids are computed once. Tests `tests/test_cosx_gpu.py:test_carried_correction`.
    Measured for PTCDA wB97X/def2-SVP, reference: final grid of the same geometry.
@@ -68,12 +73,13 @@ Gains are estimates from the table. With one cycle per geometry the gains of 1, 
    | coarse (0) + correction, 0.10 Bohr | 240 | 2.1e-4 / 5e-5 | 164 | 1.3e-4 |
 
    (Medium-grid force at the 1e-7 threshold interpolated from 342 ms at 1e-8 and 284 ms at 1e-6.)
-   One-cycle step: 2.6-2.8 s -> **1.86 s**, 3.3 s in a step that renews the correction; energy within 2e-5 Ha, forces within 6e-5 (rms 8e-6). Good for relaxation, where the atoms soon move little. For MD the energy may jump by up to ~2e-5 Ha when the correction is renewed: **NVE drift not tested**.
+   One-cycle step: 2.6-2.8 s -> **1.86 s**, 3.3 s in a step that renews the correction; energy within 2e-5 Ha, forces within 6e-5 (rms 8e-6). Good for relaxation, where the atoms soon move little. For MD the energy may jump by up to ~2e-5 Ha when the correction is renewed: NVE of benzene over 100 fs with `ShadowMD`: same drift with and without the option (-1.7 and -1.8 meV/atom/ps).
    Without the option: K of later cycles is K_final(D0) + K_coarse(D - D0), which saves the coarse K of the first density and lowers the FP32 noise (benzene, median |g| of a stalled SCF 3e-6 -> 7e-7). Computing only the change is hardly cheaper (PTCDA 150 -> 120 ms, with the threshold needed for convergence ~140): few integrals can be skipped in a molecule of this size.
    Force threshold 1e-8 -> 1e-7: 630 -> 575 ms, same error.
 6. **Setup and small host work: partly done 2026-12-25.** Forces: if the GPU gives the nuclear attraction force, only the kinetic and overlap terms are left; they are contracted once for all atoms instead of a full matrix per atom (`df/grad/rks.py:grad_elec_nuc_in_veff`). PTCDA one-cycle step, old and new alternating in one process at 78 C: forces 846 -> 784 ms, same to 4e-15 Ha/Bohr. `ShadowScanner` no longer diagonalizes the density it carries over (twice purified before).
    Tried, no gain, removed: J setup (metric, pair maps) in the background while XC and K of the first cycle run: rest of the step 1051 -> 1063 ms. Not found out why; probably J and K then wait for the same GPU and CPU threads.
-   Measured alone, 4 threads, ms: 2-center integrals of the metric 68-79, its Cholesky factor 42-60 (blocked or threaded versions slower: 84-196), DirectJ 56, pair distances for J 68, XC grid 32, one-electron integrals 33, COSX pairs 25. Next candidates: pair distances and pair maps in C.
+   Measured alone, 4 threads, ms: 2-center integrals of the metric 68-79, its Cholesky factor 42-60 (blocked or threaded versions slower: 84-196), DirectJ 56, pair distances for J 68, XC grid 32, one-electron integrals 33, COSX pairs 25.
+   Pair densities of the Coulomb force in C (`lib/smalldft/j_pairs.c`, `tests/test_j_pairs.py`): 68 -> 37 ms. The pair maps (38 ms) are left: mostly assembly of sparse matrices.
    The laptop GPU stays at 77-78 C and lowers its clock (1710 -> 1590 MHz): the same step takes 1.65 to 2.2 s. Compare only alternating runs.
 
 Not planned: one-electron integrals and libcint calls on the GPU (34 ms).

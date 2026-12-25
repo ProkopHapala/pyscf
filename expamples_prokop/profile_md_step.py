@@ -34,6 +34,7 @@ import pyscf.OpenCL.xc_grid as xg
 from pyscf import dft, gto
 from pyscf.OpenCL import get_queue
 from pyscf.scf import dm_extrapolate, hf, orbital_update, shadow
+from pyscf.OpenCL.wb97 import func_id
 
 ap = argparse.ArgumentParser()
 ap.add_argument('mol'); ap.add_argument('--xc', default='PBE'); ap.add_argument('--basis', default='def2-svp'); ap.add_argument('--grid', type=int, default=2); ap.add_argument('--k', type=int, default=3, help='exchange: 2 density fitting, 3 COSX')
@@ -100,7 +101,7 @@ for f in ('build_species_gto', 'build_box_ao_mask_64', 'build_grids_gpu'):  # na
 mol = gto.M(atom=a.mol if os.path.isfile(a.mol) else read_xyz(a.mol), basis=a.basis, verbose=0)
 mf = dft.RKS(mol, xc=a.xc).density_fit()
 mf.grids.level, mf.nlcgrids.level, mf.with_df.cosx_carry = a.grid, 1, a.carry
-gp.apply_gpu_profile(mf, 'production_box_gemm_gto', xc_eval=None if a.xc in ('PBE', 'PBE0') else 'cpu', k_backend=a.k, xc_coarse_level=a.coarse)
+gp.apply_gpu_profile(mf, 'production_box_gemm_gto', xc_eval=None if a.xc in ('PBE', 'PBE0') or func_id(a.xc) else 'cpu', k_backend=a.k, xc_coarse_level=a.coarse)
 mf.conv_tol_grad = 1e-5
 g = shadow.ShadowScanner(mf) if a.shadow else mf.nuc_grad_method().as_scanner()
 base = mf if a.shadow else g.base

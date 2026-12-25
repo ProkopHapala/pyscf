@@ -18,7 +18,7 @@ ap.add_argument('--mol', default='PTCDA'); ap.add_argument('--basis', default='6
 ap.add_argument('--T', type=float, default=300.); ap.add_argument('--df', help='df_build_mode, e.g. j_only or j_direct'); ap.add_argument('--old', action='store_true'); ap.add_argument('--tolg', type=float); ap.add_argument('--vmat-eps', type=float, help='XCGridPlan.vmat_inc_eps, 0 = full vmat every cycle'); ap.add_argument('--save', help='npy file for E_tot per step'); ap.add_argument('--profile', default='production_box_gemm_gto')
 ap.add_argument('--xc', default='PBE'); ap.add_argument('--k', type=int, default=2, help='exchange of hybrids: 2 density fitting, 3 COSX'); ap.add_argument('--levels', type=int, nargs=2, help='COSX grid levels, default cosx.LEVELS')
 ap.add_argument('--xc-coarse', type=int, help='coarse grid level of two-grid XC')
-ap.add_argument('--shadow', action='store_true', help='one SCF cycle per step, scf/shadow.py:ShadowMD'); ap.add_argument('--carry', type=float, default=0, help='with_df.cosx_carry, needs --k 3'); ap.add_argument('--xc-eval', help='cpu for functionals other than PBE, PBE0')
+ap.add_argument('--shadow', action='store_true', help='one SCF cycle per step, scf/shadow.py:ShadowMD'); ap.add_argument('--carry', type=float, default=0, help='with_df.cosx_carry, needs --k 3'); ap.add_argument('--xc-eval', help='cpu for functionals other than PBE, PBE0, wB97 family')
 a = ap.parse_args()
 if a.vmat_eps is not None:
     XCGridPlan.vmat_inc_eps = a.vmat_eps

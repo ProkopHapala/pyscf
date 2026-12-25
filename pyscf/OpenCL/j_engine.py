@@ -7,6 +7,7 @@ so no integrals are stored and the cost depends on total L only.  E = c.rho - c.
     dE/dA from V of the auxiliary density at the AO pairs, dE/dC from V of (AO pairs - auxiliary) at the auxiliary centers.
 Precision: contributions with Schwarz bound > FP64_CUT are done in FP64, the rest in FP32; sums are always FP64.
 """
+import ctypes
 import threading
 from functools import lru_cache
 from math import pi
@@ -16,7 +17,7 @@ from scipy.sparse import csr_matrix
 
 from pyscf.df.df_jk import solve_metric
 from pyscf.gto.mole import cart2sph
-from .box_gemm import SP_CART_FACTOR, split_coords4
+from .box_gemm import SP_CART_FACTOR, _lib, _p, split_coords4
 
 CUTOFF = 1e-10     # skip target/source primitives if sqrt((t|t)) sqrt((s|s)) is below
 FP64_CUT = 1e-4    # and use FP64 above this
@@ -152,15 +153,17 @@ def _schwarz_matrix(L):
     return m
 
 
+def _c(a, dtype=np.float64):
+    return np.ascontiguousarray(a, dtype=dtype)
+
+
 def schwarz(L, p, h, upper=False):
-    '''sqrt((rho|rho)) of rho = sum h_tuv Lambda_tuv(p); upper: bound for any signs of h.'''
-    idx, _ = hermite_index(L)
-    m = _schwarz_matrix(L)
-    if upper:
-        m, h = abs(m), abs(h)
-    hp = h * p[:, None] ** (0.5 * np.array([sum(a) for a in idx]))
-    q2 = 2 * pi ** 2.5 / (p * p * np.sqrt(2 * p)) * np.einsum('ni,ni->n', hp.dot(m), hp)
-    return np.sqrt(np.maximum(q2, 0.0))
+    '''sqrt((rho|rho)) of rho = sum h_tuv Lambda_tuv(p); upper: bound for any signs of h. C: lib/smalldft/j_pairs.c'''
+    m, deg = _schwarz_matrix(L), np.array([sum(a) for a in hermite_index(L)[0]], dtype=np.int32)
+    m, p, h, out = _c(abs(m) if upper else m), _c(p), _c(h), np.empty(len(p))
+    assert h.shape == (len(p), len(deg))
+    _lib().J_schwarz(ctypes.c_long(len(p)), ctypes.c_int(len(deg)), _p(m), _p(deg), _p(p), _p(h), ctypes.c_int(upper), _p(out))
+    return out
 
 
 def shift(L, h):
@@ -225,8 +228,8 @@ def hermite_E(la, lb, a, b, AB):
 def ao_pair_dists(mol, dm, cutoff=1e-13):
     '''AO primitive pairs contracted with dm, one _Dist per L = la+lb; extra: atoms ia, ib and ga (3,n,nherm(L+1)) = d/dA.'''
     atom, ls, exps, loc, X = prim_shells(mol)
-    D = (X @ (X @ dm).T).T
-    R = mol.atom_coords()
+    D, R, exps = _c((X @ (X @ dm).T).T), _c(mol.atom_coords()), _c(exps)
+    atom, loc = _c(atom, np.int64), _c(loc, np.int64)
     absD = np.maximum.reduceat(np.maximum.reduceat(abs(D), loc[:-1], axis=0), loc[:-1], axis=1)
     i, j = np.tril_indices(ls.size)
     swap = ls[i] < ls[j]
@@ -241,32 +244,12 @@ def ao_pair_dists(mol, dm, cutoff=1e-13):
             if not m.any():
                 continue
             ii, jj = i[m], j[m]
-            a, b = exps[ii], exps[jj]
-            A, B = R[atom[ii]], R[atom[jj]]
-            fac = np.where(ii == jj, 1.0, 2.0)
-            E = [hermite_E(la + 1, lb, a, b, A[:, x] - B[:, x]) for x in range(3)]
-            dE = [{(k, n): [2 * a * e for e in E[x][k + 1, n]] for k in range(la + 1) for n in range(lb + 1)} for x in range(3)]
-            for x in range(3):
-                for (k, n), e in dE[x].items():
-                    for t, v in enumerate(E[x][k - 1, n] if k else ()):
-                        e[t] = e[t] - k * v
-            _, inv = hermite_index(la + lb + 1)
-            h = np.zeros((nherm(la + lb), ii.size))
-            g = np.zeros((3, nherm(la + lb + 1), ii.size))
-            for ka, ca in enumerate(cart_list(la)):
-                for kb, cb in enumerate(cart_list(lb)):
-                    d = D[loc[ii] + ka, loc[jj] + kb] * fac
-                    e = [E[x][ca[x], cb[x]] for x in range(3)]
-                    de = [dE[x][ca[x], cb[x]] for x in range(3)]
-                    for out, f in ((h, e), (g[0], (de[0], e[1], e[2])), (g[1], (e[0], de[1], e[2])), (g[2], (e[0], e[1], de[2]))):
-                        for t, ex in enumerate(f[0]):
-                            dx = d * ex
-                            for u, ey in enumerate(f[1]):
-                                dxy = dx * ey
-                                for v, ez in enumerate(f[2]):
-                                    out[inv[t, u, v]] += dxy * ez
+            a, b, A, B = exps[ii], exps[jj], R[atom[ii]], R[atom[jj]]
+            h, g = np.empty((ii.size, nherm(la + lb))), np.empty((3, ii.size, nherm(la + lb + 1)))
+            if _lib().J_ao_pairs(ctypes.c_int(la), ctypes.c_int(lb), ctypes.c_long(ii.size), _p(_c(ii, np.int64)), _p(_c(jj, np.int64)), _p(exps), _p(atom), _p(R), _p(loc), _p(D), ctypes.c_long(len(D)), _p(h), _p(g)):
+                raise NotImplementedError(f'J_ao_pairs: angular momenta {la}, {lb}')
             P = (a[:, None] * A + b[:, None] * B) / (a + b)[:, None]
-            parts.setdefault(la + lb, []).append((P, a + b, h.T, g.transpose(0, 2, 1), atom[ii], atom[jj]))
+            parts.setdefault(la + lb, []).append((P, a + b, h, g, atom[ii], atom[jj]))
     out = []
     for L, ps in sorted(parts.items()):
         P, p, h = (np.concatenate([q[k] for q in ps]) for k in range(3))

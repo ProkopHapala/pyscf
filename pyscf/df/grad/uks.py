@@ -169,12 +169,11 @@ class Gradients(uks_grad.Gradients):
 
     _nuc_in_veff = False  # as in df/grad/rks.py
     _gpu_nuc = df_rks_grad.Gradients._gpu_nuc
-    hcore_generator = df_rks_grad.Gradients.hcore_generator
 
-    def grad_elec(self, *args, **kwargs):
+    def grad_elec(self, mo_energy=None, mo_coeff=None, mo_occ=None, atmlst=None):
         self._nuc_in_veff = self._gpu_nuc()
         try:
-            return uks_grad.Gradients.grad_elec(self, *args, **kwargs)
+            return (df_rks_grad.grad_elec_nuc_in_veff if self._nuc_in_veff else uks_grad.Gradients.grad_elec)(self, mo_energy, mo_coeff, mo_occ, atmlst)
         finally:
             self._nuc_in_veff = False
 

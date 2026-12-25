@@ -71,7 +71,10 @@ Gains are estimates from the table. With one cycle per geometry the gains of 1, 
    One-cycle step: 2.6-2.8 s -> **1.86 s**, 3.3 s in a step that renews the correction; energy within 2e-5 Ha, forces within 6e-5 (rms 8e-6). Good for relaxation, where the atoms soon move little. For MD the energy may jump by up to ~2e-5 Ha when the correction is renewed: **NVE drift not tested**.
    Without the option: K of later cycles is K_final(D0) + K_coarse(D - D0), which saves the coarse K of the first density and lowers the FP32 noise (benzene, median |g| of a stalled SCF 3e-6 -> 7e-7). Computing only the change is hardly cheaper (PTCDA 150 -> 120 ms, with the threshold needed for convergence ~140): few integrals can be skipped in a molecule of this size.
    Force threshold 1e-8 -> 1e-7: 630 -> 575 ms, same error.
-6. **Setup.** Plans and buffers reused between geometries, overlap fit and pair maps. Up to 0.2 s.
+6. **Setup and small host work: partly done 2026-12-25.** Forces: if the GPU gives the nuclear attraction force, only the kinetic and overlap terms are left; they are contracted once for all atoms instead of a full matrix per atom (`df/grad/rks.py:grad_elec_nuc_in_veff`). PTCDA one-cycle step, old and new alternating in one process at 78 C: forces 846 -> 784 ms, same to 4e-15 Ha/Bohr. `ShadowScanner` no longer diagonalizes the density it carries over (twice purified before).
+   Tried, no gain, removed: J setup (metric, pair maps) in the background while XC and K of the first cycle run: rest of the step 1051 -> 1063 ms. Not found out why; probably J and K then wait for the same GPU and CPU threads.
+   Measured alone, 4 threads, ms: 2-center integrals of the metric 68-79, its Cholesky factor 42-60 (blocked or threaded versions slower: 84-196), DirectJ 56, pair distances for J 68, XC grid 32, one-electron integrals 33, COSX pairs 25. Next candidates: pair distances and pair maps in C.
+   The laptop GPU stays at 77-78 C and lowers its clock (1710 -> 1590 MHz): the same step takes 1.65 to 2.2 s. Compare only alternating runs.
 
 Not planned: one-electron integrals and libcint calls on the GPU (34 ms).
 

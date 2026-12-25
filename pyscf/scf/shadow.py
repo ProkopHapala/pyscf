@@ -139,7 +139,7 @@ class ShadowScanner:
         else:
             logger.info(mf, 'ShadowScanner: residual %.1e after %d cycles, full SCF', self.res, self.MAX_CYCLES)
             e = self._scf(self.Do, tol=min(tol, 1e-4))
-        self.carry.push(self.improved())
+        self.carry.push_lowdin(self.kernel(*self.lowdin()))
         mf.cycles = self.n_fock - n0
         logger.info(mf, 'ShadowScanner: E= %.10g  residual %.1e  %d Fock builds%s', e, self.res, mf.cycles, ', full SCF' if self.n_scf > scf0 else '')
         return e, self.gradient()

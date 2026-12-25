@@ -53,6 +53,9 @@ class DMExtrapolator:
 
     def push(self, dm):
         '''Store the converged density of the geometry last given to guess().'''
-        dm = np.asarray(dm)
-        self.hist.append((self._s, dot(self._sh, dm, self._sh) / (2 if dm.ndim == 2 else 1)))
+        self.push_lowdin(dot(self._sh, np.asarray(dm), self._sh))
+
+    def push_lowdin(self, p):
+        '''The same for S^1/2 D S^1/2.'''
+        self.hist.append((self._s, p / (2 if p.ndim == 2 else 1)))
         self.hist = self.hist[-self.nmax:]

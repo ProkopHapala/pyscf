@@ -33,11 +33,11 @@ import pyscf.OpenCL.vv10 as vv10
 import pyscf.OpenCL.xc_grid as xg
 from pyscf import dft, gto
 from pyscf.OpenCL import get_queue
-from pyscf.scf import dm_extrapolate, hf, orbital_update
+from pyscf.scf import dm_extrapolate, hf, orbital_update, shadow
 
 ap = argparse.ArgumentParser()
 ap.add_argument('mol'); ap.add_argument('--xc', default='PBE'); ap.add_argument('--basis', default='def2-svp'); ap.add_argument('--grid', type=int, default=2); ap.add_argument('--k', type=int, default=3, help='exchange: 2 density fitting, 3 COSX')
-ap.add_argument('--coarse', type=int); ap.add_argument('--steps', type=int, default=3); ap.add_argument('--warm', type=int, default=4); ap.add_argument('--dt', type=float, default=.5); ap.add_argument('--py', action='store_true')
+ap.add_argument('--coarse', type=int); ap.add_argument('--steps', type=int, default=3); ap.add_argument('--warm', type=int, default=4); ap.add_argument('--dt', type=float, default=.5); ap.add_argument('--py', action='store_true'); ap.add_argument('--shadow', action='store_true', help='one SCF cycle per geometry, scf/shadow.py'); ap.add_argument('--carry', type=float, default=0, help='with_df.cosx_carry'); ap.add_argument('--scale', type=float, default=1, help='factor of the displacements')
 a = ap.parse_args()
 wall, ncalls, events, stack, on = defaultdict(float), defaultdict(int), [], [], [False]
 
@@ -91,17 +91,19 @@ for owner, name, label in [
         (hf, 'kernel', 'SCF: loop, energy, gradient'), (hf.SCF, 'eig', 'SCF: diagonalization'), (orbital_update.OrbitalUpdate, 'eig', 'SCF: orbital update'), (orbital_update.OrbitalUpdate, 'start', 'SCF: orbital update'), (orbital_update.OrbitalUpdate, 'canonicalize', 'SCF: canonical orbitals'), (hf.SCF, 'get_fock', 'SCF: Fock, DIIS'), (hf.SCF, 'dump_chk', 'SCF: checkpoint file'),
         (dft.rks.RKS, 'get_veff', 'SCF: veff other'), (dft.rks.RKS, 'get_j', 'SCF: J'), (cosx.CosxPlan, 'get_k', 'SCF: K'), (df_k, 'get_k_rsh', 'SCF: K'), (P, 'nr_rks_hermite_onthefly', 'SCF: XC density, matrix'), (two_grid.TwoGridXC, '_get', 'SCF: two-grid XC other'),
         (P, '_xc_after_rho', 'XC functional'), (vv10, 'exc_vxc', 'VV10'),
-        (grhf, 'grad_elec', 'force: other'), (dfg, 'get_j_force', 'force: J + nuclei'), (je, 'ao_pair_dists', 'force: J pair densities'), (je, 'aux_dists', 'force: J pair densities'), (P, 'nr_rks_xc_force', 'force: XC'), (dfg, 'get_k_force', 'force: K'), (hf.SCF, 'reset', 'other')]:
+        (shadow.ShadowScanner, 'energy', 'SCF: loop, energy, gradient'), (shadow.ShadowScanner, 'improved', 'SCF: next density'), (shadow.ShadowScanner, 'project', 'SCF: density to orbitals'),
+        (cosx.CosxPlan, 'force', 'force: K'), (grhf, 'grad_elec', 'force: other'), (dfg, 'get_j_force', 'force: J + nuclei'), (je, 'ao_pair_dists', 'force: J pair densities'), (je, 'aux_dists', 'force: J pair densities'), (P, 'nr_rks_xc_force', 'force: XC'), (dfg, 'get_k_force', 'force: K'), (hf.SCF, 'reset', 'other')]:
     wrap(owner, name, label)
 for f in ('build_species_gto', 'build_box_ao_mask_64', 'build_grids_gpu'):  # names imported by value
     setattr(cosx, f, getattr(box, f))
 
 mol = gto.M(atom=a.mol if os.path.isfile(a.mol) else read_xyz(a.mol), basis=a.basis, verbose=0)
 mf = dft.RKS(mol, xc=a.xc).density_fit()
-mf.grids.level, mf.nlcgrids.level = a.grid, 1
+mf.grids.level, mf.nlcgrids.level, mf.with_df.cosx_carry = a.grid, 1, a.carry
 gp.apply_gpu_profile(mf, 'production_box_gemm_gto', xc_eval=None if a.xc in ('PBE', 'PBE0') else 'cpu', k_backend=a.k, xc_coarse_level=a.coarse)
 mf.conv_tol_grad = 1e-5
-g = mf.nuc_grad_method().as_scanner()
+g = shadow.ShadowScanner(mf) if a.shadow else mf.nuc_grad_method().as_scanner()
+base = mf if a.shadow else g.base
 
 
 class Top:
@@ -117,16 +119,16 @@ T, cyc, prof = [[], []], [], cProfile.Profile()
 n = a.warm, a.warm + a.steps, a.warm + 2 * a.steps, a.warm + (3 if a.py else 2) * a.steps
 for i in range(n[3]):
     on[0] = n[1] <= i < n[2]
-    g.base.overlap_j_xc = not on[0]
+    base.overlap_j_xc = not on[0]
     if i == n[2]:
         prof.enable()
     t = time.perf_counter()
     F = Top.step(mol.set_geom_(x, unit='Bohr', inplace=False))[1]
     if n[0] <= i < n[2]:
         T[on[0]].append(1e3 * (time.perf_counter() - t))
-        cyc.append(g.base.cycles)
+        cyc.append(base.cycles)
     v = v - (.5 if i == 0 else 1.) * dt * F / m
-    x = x + dt * v
+    x = x + a.scale * dt * v
 prof.disable()
 gpu, cop, ker, nk = defaultdict(float), defaultdict(float), defaultdict(float), defaultdict(int)
 for label, what, ev in events:
@@ -136,7 +138,7 @@ for label, what, ev in events:
     nk[what] += 1
 N = a.steps
 W, G, C = 1e3 * sum(wall.values()) / N, sum(gpu.values()) / N, sum(cop.values()) / N
-print(f'== {a.mol} {a.xc}/{a.basis} grid {a.grid} coarse {a.coarse} K {a.k}: {mol.nao} AOs, {g.base.grids.weights.size} points, {np.mean(cyc):.1f} cycles | normal {np.median(T[0]):.0f} ms per MD step, profiled {np.median(T[1]):.0f} ms = GPU {G:.0f} + copies {C:.0f} + host {W-G-C:.0f} | load {os.getloadavg()[0]:.1f}')
+print(f'== {a.mol} {a.xc}/{a.basis} grid {a.grid} coarse {a.coarse} K {a.k}: {mol.nao} AOs, {base.grids.weights.size} points, {np.mean(cyc):.1f} cycles | normal {np.median(T[0]):.0f} ms per MD step, profiled {np.median(T[1]):.0f} ms = GPU {G:.0f} + copies {C:.0f} + host {W-G-C:.0f} | load {os.getloadavg()[0]:.1f}')
 print(f'{"stage":36s}{"calls":>6s}{"wall":>8s}{"GPU":>8s}{"copy":>7s}{"host":>8s}  [ms per MD step]')
 rows = [(k, ncalls[k] / N, 1e3 * t / N, gpu[k] / N, cop[k] / N) for k, t in wall.items()]
 for k, c, t, u, p in sorted(rows, key=lambda r: -r[2]):

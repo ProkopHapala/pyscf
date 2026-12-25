@@ -39,6 +39,21 @@ def j_force_async(ks_grad, *args, **kwargs):
     return _get_j_overlap_pool().submit(df_rhf_grad.get_j_force, ks_grad, *args, **kwargs).result
 
 
+def grad_elec_nuc_in_veff(ks_grad, mo_energy=None, mo_coeff=None, mo_occ=None, atmlst=None):
+    '''grad_elec (closed and open shell) if get_veff returns the forces of XC, J, K and nuclear attraction per atom: only the kinetic and overlap terms are left.'''
+    mf, mol = ks_grad.base, ks_grad.mol
+    if mo_energy is None: mo_energy = mf.mo_energy
+    if mo_occ is None: mo_occ = mf.mo_occ
+    if mo_coeff is None: mo_coeff = mf.mo_coeff
+    dm = ks_grad._tag_rdm1(mf.make_rdm1(mo_coeff, mo_occ), mo_coeff=mo_coeff, mo_occ=mo_occ)
+    vhf = ks_grad.get_veff(mol, dm)
+    D, W = (x if x.ndim == 2 else x.sum(axis=0) for x in (numpy.asarray(dm), numpy.asarray(ks_grad.make_rdm1e(mo_energy, mo_coeff, mo_occ))))
+    f = -2 * (numpy.einsum('xij,ij->ix', mol.intor('int1e_ipkin', comp=3), D) + numpy.einsum('xij,ij->ix', ks_grad.get_ovlp(mol), W))
+    if atmlst is None: atmlst = range(mol.natm)
+    aoslices = mol.aoslice_by_atom()
+    return numpy.array([f[aoslices[ia,2]:aoslices[ia,3]].sum(axis=0) + ks_grad.extra_force(ia, {'vhf': vhf}) for ia in atmlst])
+
+
 def get_veff(ks_grad, mol=None, dm=None):
     '''Coulomb + XC functional
     '''
@@ -186,25 +201,12 @@ class Gradients(rks_grad.Gradients):
         from pyscf.OpenCL.j_engine import use_gpu
         return use_gpu(mol, auxmol)
 
-    def grad_elec(self, *args, **kwargs):
+    def grad_elec(self, mo_energy=None, mo_coeff=None, mo_occ=None, atmlst=None):
         self._nuc_in_veff = self._gpu_nuc()
         try:
-            return rks_grad.Gradients.grad_elec(self, *args, **kwargs)
+            return (grad_elec_nuc_in_veff if self._nuc_in_veff else rks_grad.Gradients.grad_elec)(self, mo_energy, mo_coeff, mo_occ, atmlst)
         finally:
             self._nuc_in_veff = False
-
-    def hcore_generator(self, mol=None):
-        if not self._nuc_in_veff:
-            return rks_grad.Gradients.hcore_generator(self, mol)
-        mol = self.mol if mol is None else mol
-        h1 = -mol.intor('int1e_ipkin', comp=3)
-        aoslices = mol.aoslice_by_atom()
-        def hcore_deriv(atm_id):
-            p0, p1 = aoslices[atm_id,2:]
-            v = numpy.zeros_like(h1)
-            v[:,p0:p1] = h1[:,p0:p1]
-            return v + v.transpose(0,2,1)
-        return hcore_deriv
 
     def extra_force(self, atom_id, envs):
         e1 = rks_grad.Gradients.extra_force(self, atom_id, envs)

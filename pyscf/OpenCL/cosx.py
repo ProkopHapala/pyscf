@@ -236,6 +236,9 @@ class CosxPlan:
             g = self.grids[level] = _Grid(self, level)
             Sn = self._products(g, 'dense')
             g.Sn = (Sn + Sn.T) / 2
+            err = abs(g.Sn - self.S).max()
+            if not err < .5:  # also nan
+                raise RuntimeError(f'COSX: overlap on grid level {level} ({g.size} points) differs from the analytic one by {err:.1e}, {(abs(g.Sn).max(axis=1) == 0).sum()} empty rows: GPU result is wrong')
             g.P = (np.eye(len(Sn)) + np.linalg.solve(g.Sn, self.S)) / 2
         return self.grids[level]
 

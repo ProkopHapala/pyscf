@@ -67,3 +67,11 @@ def test_not_for_rohf():
     mf.dm_extrapolation, mf.orbital_update = 6, 1
     with pytest.raises(NotImplementedError):
         mf.as_scanner()
+
+
+def test_repeated_geometry():
+    '''The same geometry several times, also right at the start: no singular matrix in the extrapolation.'''
+    mol = gto.M(atom=H2O, basis='def2-svp', verbose=0)
+    g, m2 = _scanner(mol, 'HF', 1), _path(mol, .02)[1]
+    e = [g(m)[0] for m in (mol, mol, mol, m2, m2, mol)]
+    assert max(abs(e[i] - e[0]) for i in (1, 2, 5)) < 1e-9 and abs(e[3] - e[4]) < 1e-9

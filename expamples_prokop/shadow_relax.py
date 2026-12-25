@@ -5,7 +5,7 @@
   force: ordinary formula with D_out and the eigenvalues of F[D_in] + (full only) derivative of S^-1/2 contracted with F[D_out] - F[D_in], a second Fock build
 
   python3 expamples_prokop/shadow_relax.py fd                         force against finite differences at an unconverged density, H2O, CPU FP64
-  python3 expamples_prokop/shadow_relax.py relax METHOD FILE [XC BASIS FMAX MIX NMAX RTOL]  METHOD: bfgs, fire (converged SCF), shadow1 (one Fock build), shadow2 (with the extra term), shadow1-bfgs, shadow2-bfgs
+  python3 expamples_prokop/shadow_relax.py relax METHOD FILE [XC BASIS FMAX MIX NMAX RTOL K_BACKEND COSX_CARRY GRID OUT.xyz]  METHOD: bfgs, fire (converged SCF), shadow1 (one Fock build), shadow2 (with the extra term), shadow1-bfgs, shadow2-bfgs
 """
 import sys
 import time
@@ -147,7 +147,16 @@ def fd():
         print(f'displacement {a:.2f} Bohr: residual {sh.res:.1e}, dE {ref:+.6f}, error 1 build {out[0]:+.1e}, 2 builds {out[1]:+.1e}', flush=True)
 
 
-def relax(method, path, xc='PBE', basis='def2-svp', fmax=.01, mix=.6, nmax=2, rtol='inf'):
+def cool(hot=76, ok=66):
+    '''Wait while the GPU is hot.'''
+    from subprocess import check_output
+    temp = lambda: int(check_output(['nvidia-smi', '--query-gpu=temperature.gpu', '--format=csv,noheader']))
+    if temp() >= hot:
+        while temp() > ok:
+            time.sleep(3)
+
+
+def relax(method, path, xc='PBE', basis='def2-svp', fmax=.01, mix=.6, nmax=2, rtol='inf', k=2, carry=0, grid=3, out=None):
     from ase.calculators.calculator import Calculator, all_changes
     from ase.io import read
     from ase.optimize import BFGS, FIRE
@@ -156,14 +165,15 @@ def relax(method, path, xc='PBE', basis='def2-svp', fmax=.01, mix=.6, nmax=2, rt
     at = read(path)
     mk = lambda x: gto.M(atom=list(zip(at.get_chemical_symbols(), x.tolist())), basis=basis, verbose=0)
 
-    def setup(coarse):
+    def setup(coarse, carried=True):
         mf = dft.RKS(mk(at.positions), xc=xc).density_fit()
-        mf.grids.level, mf.nlcgrids.level = 3, 1
+        mf.grids.level, mf.nlcgrids.level = int(grid), 1
+        mf.with_df.cosx_carry = float(carry) if carried else 0
         pbe = xc in ('PBE', 'PBE0')
-        apply_gpu_profile(mf, 'production_box_gemm_gto', xc_eval=None if pbe else 'cpu', xc_coarse_level=None if pbe or not coarse else 0)
+        apply_gpu_profile(mf, 'production_box_gemm_gto', k_backend=int(k), xc_eval=None if pbe else 'cpu', xc_coarse_level=None if pbe or not coarse else 0)
         return mf
     mf = setup(not method.startswith('shadow'))  # the coarse XC grid needs a nearly converged density
-    log = []
+    log, pause = [], [0.]
     run = Shadow(mf, 'shadow2' in method, float(mix), int(nmax), float(rtol)) if method.startswith('shadow') else mf.nuc_grad_method().as_scanner()
 
     class Calc(Calculator):
@@ -171,14 +181,22 @@ def relax(method, path, xc='PBE', basis='def2-svp', fmax=.01, mix=.6, nmax=2, rt
 
         def calculate(self, atoms=None, properties=('energy',), system_changes=all_changes):
             super().calculate(atoms, properties, system_changes)
+            t = time.time()
+            cool()
+            pause[0] += time.time() - t
+            t, n = time.time(), getattr(run, 'n_fock', 0)
             e, g = run(mk(atoms.positions))
-            log.append((run.res, 1 + run.full) if isinstance(run, Shadow) else (0., run.base.cycles))
+            t = time.time() - t
+            log.append((run.res, run.n_fock - n) if isinstance(run, Shadow) else (0., run.base.cycles))
+            print(f'  {len(log):3d} E {e:.6f} max|F| {np.linalg.norm(g, axis=1).max() * HA / BOHR:.4f} eV/A, {log[-1][1]} builds, residual {log[-1][0]:.1e}, {t:.2f} s', flush=True)
             self.results = {'energy': e * HA, 'forces': -g * HA / BOHR}
     at.calc = Calc()
     t = time.time()
     ok = (BFGS if 'bfgs' in method else FIRE)(at, logfile=None).run(fmax=float(fmax), steps=200)
-    t = time.time() - t
-    mf2 = setup(False)
+    t = time.time() - t - pause[0]
+    if out:
+        at.write(out)
+    mf2 = setup(False, False)
     e = mf2.kernel()
     g = mf2.nuc_grad_method().kernel()
     n = run.n_fock if isinstance(run, Shadow) else sum(x[1] for x in log)

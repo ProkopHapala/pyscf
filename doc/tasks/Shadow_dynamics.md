@@ -8,7 +8,7 @@ timestamp: 2026-12-24
 
 # Shadow dynamics: one SCF step per geometry
 
-Status: **works for relaxation as a prototype** (`expamples_prokop/shadow_relax.py`, closed shell): one SCF step per geometry, 2.6-3.3x fewer Fock builds than BFGS with converged SCF. MD not tested. Not in the library.
+Status: **works for relaxation as a prototype** (`expamples_prokop/shadow_relax.py`, closed shell; PTCDA wB97X: 2x faster, same minimum, `MD_step_plan.md`): one SCF step per geometry, 2.6-3.3x fewer Fock builds than BFGS with converged SCF. MD not tested. Not in the library.
 
 ## Idea
 

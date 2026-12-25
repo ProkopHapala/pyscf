@@ -36,7 +36,7 @@ class DMExtrapolator:
         if len(self.hist) > 1:
             A = np.array([(h[0] - s1).ravel() for h in self.hist[:-1]])
             G = A.dot(A.T)
-            c = np.linalg.solve(G + self.reg**2 * np.trace(G) * np.eye(len(A)), A.dot((s - s1).ravel()))
+            c = np.linalg.solve(G + (self.reg**2 * np.trace(G) or 1.) * np.eye(len(A)), A.dot((s - s1).ravel()))  # G = 0: all geometries equal, c = 0
             c = np.append(c, 1 - c.sum())
             p = sum(ck * h[1] for ck, h in zip(c, self.hist))
             err = np.linalg.norm(dot(p, p) - p)

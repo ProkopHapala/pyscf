@@ -31,6 +31,21 @@ Prototype `shadow_relax.py:Shadow` (scalar extrapolation from 2 geometries, one 
 
 **Consequence: work done once per geometry comes first.** New order: K force and K of the first build (5), setup (6), then the one-cycle step (2), then 3 and 4.
 
+## Relaxation of PTCDA with one SCF cycle per geometry (2026-12-25)
+
+wB97X/def2-SVP, grid 2, BFGS, fmax 0.01 eV/A, from `data/xyz/PTCDA.xyz`; cooling pauses not counted. `shadow_relax.py relax shadow1-bfgs|bfgs data/xyz/PTCDA.xyz WB97X def2-svp .01 .4 2 .03 3 .1|0 2`. Single runs.
+
+| | geometries | Fock builds | time | converged SCF at the end: E, max force |
+|---|---|---|---|---|
+| one cycle, `cosx_carry = 0.1` | 23 | 50 | 50.8 s | -1369.4939794, 0.0097 eV/A |
+| converged SCF, final grid | 23 | 153 | 101.8 s | -1369.4939796, 0.0087 eV/A |
+
+- Same minimum: rmsd 0.0008 A (largest 0.0023 A), bond lengths within 0.0004 A; the start was 0.056 A away.
+- A step with one Fock build: 1.51-1.59 s, 2.7 s when the K correction was renewed (once, at geometry 18, among the steps with one build). Converged: 2.9-7.7 s, some steps disturbed by other programs; the same run before, stopped by the error below, took 81 s for 20 geometries, so ~90 s undisturbed (estimate). Speedup 1.8-2x.
+- The first 7 geometries need up to 7 builds (residual > 0.03, large steps), later always one.
+
+**Open: one run with converged SCF stopped at geometry 21 with "LinAlgError: Singular matrix".** The traceback was lost and it did not happen again (the same run again, 23 geometries; 35 PTCDA and 188 benzene geometries with small steps). Found on the way and fixed: the density extrapolation failed if all geometries so far are identical; that cannot be the cause at geometry 21. The COSX overlap fit was well conditioned in 280 grids; it now checks its GPU result and raises a clear error.
+
 ## Steps, by priority
 
 Gains are estimates from the table. With one cycle per geometry the gains of 1, 3 and 4 shrink to a fraction, so the order is checked with the profiler after every step.

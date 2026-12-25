@@ -29,7 +29,7 @@ from .k_force import contracted_shells
 SB = 512             # points per superbox
 KSUM = 64            # points of K summed in plain FP32, then compensated (Kahan) up to SB
 LEVELS = (0, 2)      # sgx grid levels: coarse, fine
-MEDIUM = 1           # level used with a correction from a previous geometry (with_df.cosx_carry)
+CARRY_FORCE = 10.    # with_df.cosx_force (Ha/Bohr) known: corrections are kept up to CARRY_FORCE * cosx_force Bohr if that is more than cosx_carry; their error is ~2e-3 Ha/Bohr^2 * distance, so 2 % of the force
 SWITCH = 2e-3        # max |dD| between cycles below which K is computed on the final grid; computed again if D moves by 5 times that
 IDEM = 1e-3          # max |DSD - D| of a first density that is good enough for the final grid
 CUT = 1e-8           # skip shell pairs that contribute less than this to G
@@ -47,16 +47,24 @@ def _e(a): return 'e_%d%d%d' % tuple(a)
 
 
 def gen_integrals(la, lb, nop, ns):
-    '''OpenCL source of cosx_<la><lb>: G += A F for all shell pairs of the class. One work item per grid point, so no two of them write the same element.'''
+    '''OpenCL source of cosx_<la><lb>: G += A F for all shell pairs of the class. One work item per grid point, so no two of them write the same element.
+    The 64 points of a work group share the screening: every work item tests another pair, the result is a bit mask.'''
     L = la + lb; na, nb = len(cart_list(la)), len(cart_list(lb)); c = []; w = c.append
     w(f'''__kernel __attribute__((reqd_work_group_size(64,1,1))) void cosx_{la}{lb}(__global const float4 *gr, __global const float4 *pr, __global const float4 *ab, __global const int *pq, __global const float *qb, __global const float *Fm,
-    __global const float *F, __global float *G, __global const float *boys, int ng, int nt, int nc, int g0, int k0, int k1, float cut, float f0, float f1, float w2) {{
-  const int g = get_global_id(0), t = get_group_id(0);
+    __global const float *F, __global float *G, __global const float *boys, int ng, int nt, int nc, int g0, int np, float cut) {{
+  const int g = get_global_id(0), t = get_group_id(0), lid = get_local_id(0); __local uint mask[2];
   const float4 chi = gr[2*(g0+g)], clo = gr[2*(g0+g)+1]; int acur = -1;
   float {", ".join(f"ga{i}_{n}=0, fa{i}_{n}=0" for i in range(na) for n in range(ns))};
-  for (int k = k0; k < k1; k++) {{
+  for (int kb = 0; kb < np; kb += 64) {{
+    if (lid < 2) mask[lid] = 0;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    {{ const int k = kb + lid; if (k < np && qb[k] * fmax(Fm[pq[6*k+4]*nt+t], Fm[pq[6*k+5]*nt+t]) >= cut) atomic_or(mask + lid/32, 1u << (lid & 31)); }}
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint m2[2] = {{mask[0], mask[1]}};
+    barrier(CLK_LOCAL_MEM_FENCE);  // mask is reset only after all have read it
+  for (int mw = 0; mw < 2; mw++) for (uint mb = m2[mw]; mb; mb &= mb - 1) {{
+    const int k = kb + 32*mw + 31 - clz(mb & -mb);
     __global const int *s = pq + 6*k;  // prim0, prim1, ao a, ao b, shell a, shell b
-    if (qb[k] * fmax(Fm[s[4]*nt+t], Fm[s[5]*nt+t]) < cut) continue;
     if (s[2] != acur) {{
       if (acur >= 0) {{ {" ".join(f"G[(size_t)(acur+{i}+{n}*nc)*ng+g] += ga{i}_{n};" for i in range(na) for n in range(ns))} }}
       acur = s[2]; {" ".join(f"ga{i}_{n} = 0; fa{i}_{n} = F[(size_t)(acur+{i}+{n}*nc)*ng+g];" for i in range(na) for n in range(ns))}
@@ -64,11 +72,11 @@ def gen_integrals(la, lb, nop, ns):
     es = [a for l in range(la, L + 1) for a in cart_list(l)]
     w('    float ' + ', '.join(_e(a) + '=0' for a in es) + ';')
     w(f'''    for (int ip = s[0]; ip < s[1]; ip++) {{
-      const float4 P = pr[3*ip], Pl = pr[3*ip+1], A = pr[3*ip+2];  // P,p | P lo,coef | P-A, 1/2p
+      const float4 P = pr[4*ip], Pl = pr[4*ip+1], A = pr[4*ip+2], O = pr[4*ip+3];  // P,p | P lo,- | P-A, 1/2p | w^2/(w^2+p), coefficients of the two operators
       const float x = (P.x-chi.x)+(Pl.x-clo.x), y = (P.y-chi.y)+(Pl.y-clo.y), z = (P.z-chi.z)+(Pl.z-clo.z), T0 = P.w*(x*x+y*y+z*z), h = A.w;
       float {", ".join(f"r000_{m}=0" for m in range(L+1))};
       for (int op = 0; op < {nop}; op++) {{
-        const float s2 = op ? w2/(w2+P.w) : 1, T = T0*s2; float u = Pl.w*(op ? f1 : f0)*(op ? sqrt(s2) : 1.0f);
+        const float s2 = op ? O.x : 1, T = T0*s2; float u = op ? O.z : O.y;
         float {", ".join(f"F{m}" for m in range(L+1))};
         if (T < {T_MAX}f) {{
           const int i = (int)(T*{1/T_STEP}f+0.5f); const float d = i*{T_STEP}f-T; __global const float *f = boys+i*{L+6};
@@ -103,13 +111,13 @@ def gen_integrals(la, lb, nop, ns):
         for i in range(na): w(f'      ga{i}_{n} += ' + ' + '.join(f'{H(i,j)}*fb{j}' for j in range(nb)) + ';')
         for j in range(nb): w(f'      gb[(size_t){j}*ng] += ' + ' + '.join(f'{H(i,j)}*fa{i}_{n}' for i in range(na)) + '; ' )
         w('    }')
-    w('  }')
+    w('  } }')
     w(f'  if (acur >= 0) {{ {" ".join(f"G[(size_t)(acur+{i}+{n}*nc)*ng+g] += ga{i}_{n};" for i in range(na) for n in range(ns))} }}\n}}')
     return '\n'.join(c)
 
 
-def shell_pairs(mol, sh):
-    '''Primitive pairs grouped by contracted shell pair, {(la, lb): (prim (n,3,4), AB, idx (npair,6), bound)}, la >= lb.'''
+def shell_pairs(mol, sh, f):
+    '''Primitive pairs grouped by contracted shell pair for the operators f = f0, f1, w^2, {(la, lb): (prim (n,4,4), AB, idx (npair,6), bound)}, la >= lb.'''
     ns = [s[3].size for s in sh]
     ish = np.repeat(np.arange(len(sh)), ns)
     ls, loc = (np.array([s[k] for s in sh], dtype=np.int32) for k in (1, 2))
@@ -130,10 +138,11 @@ def shell_pairs(mol, sh):
         A, B = a[k], b[k]
         first = np.flatnonzero(np.r_[True, (A[1:] != A[:-1]) | (B[1:] != B[:-1])])
         P = (e[i[k], None] * R[A] + e[j[k], None] * R[B]) / p[k, None]
-        prim = np.zeros((k.size, 3, 4), dtype=np.float32)
+        prim = np.zeros((k.size, 4, 4), dtype=np.float32)
         prim[:, 0], prim[:, 1] = split_coords4(P)
         prim[:, 2, :3] = P - R[A]
-        prim[:, 0, 3], prim[:, 1, 3], prim[:, 2, 3] = p[k], q[k], .5 / p[k]
+        s2 = f[2] / (f[2] + p[k])
+        prim[:, 0, 3], prim[:, 2, 3], prim[:, 3, :3] = p[k], .5 / p[k], np.stack([s2, q[k] * f[0], q[k] * f[1] * np.sqrt(s2)], axis=1)
         A, B = A[first], B[first]
         AB = np.zeros((A.size, 4), dtype=np.float32)
         AB[:, :3] = R[A] - R[B]
@@ -206,7 +215,7 @@ class CosxPlan:
         self.S = mol.intor_symmetric('int1e_ovlp')
         self.bao = ro(np.stack(split_coords4(mol.atom_coords()), axis=1)), *(ro(self.gto[k]) for k in ('sp_gto_range', 'sp_gto_prim', 'cart_meta'))
         self.bshell = ro(np.array([(s[2], (s[1]+1)*(s[1]+2)//2) for s in self.sh], dtype=np.int32))
-        self.cls = [(k, len(v[2]), *(ro(x) for x in v), ro(boys_table(sum(k) + 5).astype(np.float32))) for k, v in shell_pairs(mol, self.sh).items()]
+        self.cls = [(k, len(v[2]), *(ro(x) for x in v), ro(boys_table(sum(k) + 5).astype(np.float32))) for k, v in shell_pairs(mol, self.sh, self.f).items()]
         self.grids, self.bufs, self.last, self.ref, self.events, self.carry = {}, {}, None, None, None, None
 
     def _kernels(self, ns):
@@ -281,7 +290,7 @@ class CosxPlan:
                 self._run('F', k['cosx_f'], (c.ng // WT * nt * L,), (L,), bW, phi, g.w, g.off, g.list, bF, s0, ng, i32(nc), i32(N), *loc)
                 self._run('Fmax', k['cosx_fmax'], (len(self.sh), c.ng // 64), None, bF, self.bshell, bFm, ng, i32(nc))
                 for (la, lb), n, pr, AB, idx, qb, boys in self.cls:
-                    self._run('integrals', k[f'cosx_{la}{lb}'], (c.ng,), (64,), g.gr, pr, AB, idx, qb, bFm, bF, bG, boys, ng, i32(c.ng // 64), i32(nc), i32(c.s0 * SB), i32(0), i32(n), cut, *self.f)
+                    self._run('integrals', k[f'cosx_{la}{lb}'], (c.ng,), (64,), g.gr, pr, AB, idx, qb, bFm, bF, bG, boys, ng, i32(c.ng // 64), i32(nc), i32(c.s0 * SB), i32(n), cut)
             self._run('K', k['cosx_k'], (c.ntask * nt * L,), (L,), phi, bG, g.off, c.task, bKp, s0, ng, i32(N), *loc)
             self._run('Kadd', k['cosx_add'], (N, nc), None, bKp, c.row_off, c.rows, bK, i32(N))
             if force:
@@ -349,17 +358,17 @@ class CosxPlan:
         return K.copy().reshape(np.shape(dm))
 
     def _carried(self, what, shape):
-        '''Correction medium -> final grid of a geometry less than carry_max Bohr away, or None.'''
+        '''Correction coarse -> final grid of a geometry less than carry_max Bohr away, or None.'''
         key, R, x = self.carry.get(what, (None, None, None))
         if key == (self.key, shape) and np.linalg.norm(self.mol.atom_coords() - R, axis=1).max() < self.carry_max:
             return x
 
     def _final(self, what, shape, f):
-        '''f(level) on the final grid, or on the medium one + correction carried from a previous geometry.'''
-        fine = self.levels[-1]
-        if self.carry is None or fine <= MEDIUM:
+        '''f(level) on the final grid, or on the coarse one + correction carried from a previous geometry.'''
+        coarse, fine = self.levels[0], self.levels[-1]
+        if self.carry is None or fine <= coarse:
             return f(fine)
-        x, m = self._carried(what, shape), f(MEDIUM)
+        x, m = self._carried(what, shape), f(coarse)
         if x is None:
             y = f(fine)
             self.carry[what] = (self.key, shape), self.mol.atom_coords(), y - m
@@ -390,12 +399,12 @@ class CosxPlan:
 
 
 def cosx_plan(mf):
-    '''CosxPlan of mf, kept on mf.with_df until reset() or another functional. with_df.cosx_carry (Bohr, 0 = off): corrections of the medium grid are kept while no atom moves further.'''
+    '''CosxPlan of mf, kept on mf.with_df until reset() or another functional. with_df.cosx_carry (Bohr, 0 = off): corrections of the coarse grid are kept while no atom moves further, or further than allowed by the size of the forces, with_df.cosx_force.'''
     from .df_k import k_operators
     d, ops = mf.with_df, k_operators(mf)
     if not isinstance(d._k_plan, CosxPlan) or d._k_plan.ops != ops or d._k_plan.mol is not mf.mol or d._k_plan.ctx is not get_ctx() or d._k_plan.levels != tuple(d.cosx_levels or LEVELS):
         d._k_plan = p = CosxPlan(mf.mol, ops, d.cosx_levels)
         if d.cosx_carry:
             m = mf.mol
-            p.carry, p.carry_max, p.key = d._cosx_corr, d.cosx_carry, (ops, p.levels, m.nelec, m.cart, m._bas.tobytes(), m._env[m.nbas and m._bas[:, 5].min():].tobytes())
+            p.carry, p.carry_max, p.key = d._cosx_corr, max(d.cosx_carry, CARRY_FORCE * d.cosx_force), (ops, p.levels, m.nelec, m.cart, m._bas.tobytes(), m._env[m.nbas and m._bas[:, 5].min():].tobytes())
     return d._k_plan

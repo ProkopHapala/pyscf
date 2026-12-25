@@ -79,6 +79,7 @@ NVE, start 300 K (falls to about half by equipartition), 0.5 fs, def2-SVP, grid 
 
 - The drift comes from carrying the density in a way that is not time-reversible, not from the missing second Fock build. `ShadowMD` uses the propagation of "Idea" above with 6 coefficients and K = 0.4 (scalar).
 - The multisecant kernel of the relaxation is **unstable** in this propagation (E_tot explodes within 100 steps). 4 coefficients (alpha 0.15) drift by -39 meV/atom/ps, 8 are as good as 6. K = 0.15-0.25 is stable with a 3-4x larger residual.
+- (`cosx_carry` meant the medium grid in these runs; it is the coarse one now, not repeated for MD.)
 - PTCDA wB97X, `cosx_carry = 0.1`, 30 fs: 1.57 s per step, E_tot within -0.40/+0.19 mHa (E_kin 39 mHa), residual constant at 1-2e-2, no visible drift; too short for a number.
 - Not tested: more than 200 fs, radicals except H2O+ (75 fs), time steps other than 0.5 fs, small gaps. Drifts below ~1 meV/atom/ps are not resolved in runs this short.
 

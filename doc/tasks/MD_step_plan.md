@@ -48,7 +48,29 @@ wB97X/def2-SVP, grid 2, BFGS, fmax 0.01 eV/A, from `data/xyz/PTCDA.xyz`; cooling
 
 ## Now (2026-12-25, evening)
 
-PTCDA wB97X/def2-SVP, one cycle per geometry, `cosx_carry = 0.1`: **1.44-1.57 s per step** (relaxation and MD). GPU kernels take ~1.0 s of it: exchange 0.50 (SCF 0.24, force 0.26), Coulomb 0.27, XC 0.20. Host work of ~0.5 s is spread over many parts of 20-50 ms. Below 1 s needs faster exchange and Coulomb kernels or a faster GPU, not more tuning of the host.
+PTCDA wB97X/def2-SVP, one cycle per geometry, `cosx_carry = 0.1`: **1.44-1.57 s per step** (relaxation and MD; before the changes of the next section). GPU kernels take ~1.0 s of it: exchange 0.50 (SCF 0.24, force 0.26), Coulomb 0.27, XC 0.20. Host work of ~0.5 s is spread over many parts of 20-50 ms. Below 1 s needs faster exchange and Coulomb kernels or a faster GPU, not more tuning of the host.
+
+## Exchange (2026-12-25, night)
+
+**Fewer integrals helped, faster kernels hardly.** PTCDA wB97X/def2-SVP, `ShadowScanner`, BFGS to 0.01 eV/A:
+
+| | step with 1 Fock build | whole relaxation |
+|---|---|---|
+| medium grid + carried correction, max_residual 0.03 | 1.46 s | 53 s, 23 geometries, 50 builds |
+| **coarse grid** + carried correction | **1.25 s** | 45 s, 24 geometries, 51 builds |
+| the same, `max_residual = 0.1` (new default), first SCF to 1e-3 | 1.25 s | **40 s**, 24 geometries, 39 builds |
+
+Same minimum in all runs: energy to 2e-7 Ha, bond lengths to 0.0002 A, max force of a converged SCF there 0.007-0.010 eV/A. Single runs; on a hot GPU (78 C) the same step takes up to 1.6 s.
+
+- Force error along this path, max, Ha/Bohr: coarse grid 1e-3, medium 3e-4; with a correction from 0.05 Bohr away 7e-5 and 4e-5, from 0.1 Bohr 1.3e-4 and 8e-5. So the coarse grid (28k instead of 52k points) loses little. The error is ~2e-3 Ha/Bohr^2 x distance.
+- `ShadowScanner` keeps a correction up to 10 Bohr^2/Ha x largest force of the last geometry (error ~2 % of the force), at least `cosx_carry`. Recommended `cosx_carry = 0.05`: same number of renewals for PTCDA as 0.1 and more accurate at the end. Energies of early geometries are off by up to ~1e-4 Ha: use optimizers that need only forces (BFGS, FIRE), or `cosx_carry = 0`.
+- `max_residual = 0.1` also tested for malonaldehyde and distorted benzene, PBE0 and wB97X: same minima, up to 20 % fewer builds.
+
+Integral kernels, 187 ms for one K on the medium grid, split with crippled kernels: arithmetic of the primitives ~100, memory ~64 (at the bandwidth limit), screening 22. The parts overlap, so removing one hides behind the others; the card also runs at its power limit (35 W).
+- Screening shared by the 64 work items of a tile (bit mask) + factors of the second operator precomputed: 199 -> 190 ms. Kept, exact.
+- Blocks of rows in local memory: 214 ms, slower, fewer threads fit. Removed.
+- Dropping small primitives per tile: only 10 % of them. Not done.
+- Not done: the tight primitives of a contracted s shell replaced by 2 points of a Gauss quadrature in 1/p for distant tiles; estimated 20-25 % of the integrals, about 50 ms per step.
 
 ## Steps, by priority
 

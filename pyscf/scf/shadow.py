@@ -44,7 +44,7 @@ class Kernel:
 class ShadowScanner:
     MAX_CYCLES = 15  # cycles at one geometry before a full SCF is done
 
-    def __init__(self, mf, max_residual=.03, mix=.4, nmax=2):
+    def __init__(self, mf, max_residual=.1, mix=.4, nmax=2):
         if not isinstance(mf, (hf.RHF, uhf.UHF)) or isinstance(mf, rohf.ROHF):
             raise NotImplementedError(f'ShadowScanner for {type(mf).__name__}')
         self.mf, self.max_residual, self.mix, self.nmax = mf, max_residual, mix, nmax
@@ -133,6 +133,9 @@ class ShadowScanner:
         if key != self.key:
             self.carry, self.key = DMExtrapolator(self.nmax), key
         mf.reset(mol)
+        df = getattr(mf, 'with_df', None)
+        if df is not None and max_residual:
+            df.cosx_force = 0  # accurate result wanted
         D, n0, scf0 = self.carry.guess(mf.get_ovlp()), self.n_fock, self.n_scf
         if D is None:
             e = self._scf(mf.get_init_guess())
@@ -148,7 +151,10 @@ class ShadowScanner:
         self.carry.push_lowdin(self.kernel(*self.lowdin()))
         mf.cycles = self.n_fock - n0
         logger.info(mf, 'ShadowScanner: E= %.10g  residual %.1e  %d Fock builds%s', e, self.res, mf.cycles, ', full SCF' if self.n_scf > scf0 else '')
-        return e, self.gradient()
+        g = self.gradient()
+        if df is not None and not max_residual:
+            df.cosx_force = abs(g).max()  # relaxation: accuracy of the next exchange with df.cosx_carry
+        return e, g
 
 
 class ShadowMD(ShadowScanner, lib.GradScanner):

@@ -39,7 +39,7 @@ def test_against_converged(atom, basis, charge, method, gpu):
         if i:
             assert scan.mf.cycles <= 3
         e0, f0 = ref(m)
-        assert abs(e - e0) < 2e-4 and abs(f - f0).max() < 6e-3 and scan.res <= .03
+        assert abs(e - e0) < 2e-4 and abs(f - f0).max() < 6e-3 and scan.res <= scan.max_residual
     assert scan.n_scf == 1
     e, f = scan(path[-1], max_residual=2e-5 if gpu else 1e-6)
     assert abs(e - e0) < (2e-6 if gpu else 1e-9) and abs(f - f0).max() < (2e-5 if gpu else 1e-6)

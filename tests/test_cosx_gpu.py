@@ -107,7 +107,7 @@ def test_no_silent_fallback():
 
 @pytest.mark.parametrize('xc,charge', (('WB97X', 0), ('PBE0', 1)))
 def test_carried_correction(xc, charge, monkeypatch):
-    '''Medium grid + correction of a previous geometry: close to the final grid, and not used after a large step or for another molecule.'''
+    '''Coarse grid + correction of a previous geometry: close to the final grid, and not used after a large step or for another molecule.'''
     mol = _mol(BENZENE if xc == 'WB97X' else H2O, 'def2-svp', charge)
     scan = [_mf(mol, xc) for _ in range(2)]
     scan[0].with_df.cosx_carry = .1
@@ -120,9 +120,12 @@ def test_carried_correction(xc, charge, monkeypatch):
         m = mol.set_geom_(mol.atom_coords() + step * v, unit='Bohr', inplace=False)
         levels.clear()
         e, g = scan[0](m)
-        assert (2 in levels) == fine and 1 in levels
+        assert (2 in levels) == fine and 0 in levels
         e0, g0 = scan[1](m)
-        assert abs(e - e0) < 1e-5 and abs(g - g0).max() < 5e-5
+        assert abs(e - e0) < 3e-5 and abs(g - g0).max() < 1e-4
     levels.clear()
+    scan[0].base.with_df.cosx_force = .05  # large forces: the correction is kept over a longer distance, here .5 Bohr
+    e, g = scan[0](mol.set_geom_(mol.atom_coords() - .05 * v, unit='Bohr', inplace=False))
+    assert 2 not in levels and abs(g).max() > 1e-3
     scan[0](_mol(H2O, 'def2-tzvp', charge))
     assert 2 in levels

@@ -12,70 +12,15 @@ import time
 
 import numpy as np
 
-from pyscf import dft, gto, lib, scf
-from pyscf.scf.dm_extrapolate import DMExtrapolator
+from pyscf import dft, gto
+from pyscf.scf.shadow import ShadowScanner
 
 
-class Kernel:
-    """P + K (P_out - P), K = approximate inverse Jacobian of the residual (multisecant, Anderson type) from (P, residual) pairs; Loewdin basis"""
-    def __init__(self, mix, reg=1e-3):
-        self.mix, self.reg, self.x, self.r = mix, reg, [], []
-
-    def add(self, x, r):
-        self.x.append(x.ravel())
-        self.r.append(r.ravel())
-
-    def freeze(self):
-        dx, self.dr = np.diff(self.x, axis=0), np.diff(self.r, axis=0)
-        n = np.linalg.norm(self.dr, axis=1)[:, None]
-        self.dr = self.dr / n
-        self.dy = dx / n + self.mix * self.dr
-        self.A = np.linalg.inv(self.dr @ self.dr.T + self.reg * np.eye(len(n)))
-
-    def __call__(self, x, r):
-        return x + self.mix * r - ((self.A @ (self.dr @ r.ravel())) @ self.dy).reshape(r.shape)
-
-
-class Shadow:
-    def __init__(self, mf, full=False, mix=0.6, nmax=2, rtol=np.inf):
-        self.mf, self.full, self.mix, self.rtol = mf, full, mix, rtol  # rtol: another SCF step while max |D_out - D_in| is larger
-        self.carry = DMExtrapolator(nmax)
-        self.weight = 0.
-        self.kernel = Kernel(mix)
-        self.n_fock = 0
-
-    def fock(self, dm):
-        assert abs(dm - dm.T).max() < 1e-10
-        self.n_fock += 1
-        mf = self.mf
-        v = mf.get_veff(mf.mol, dm)
-        return self.h + v, mf.energy_elec(dm, self.h, v)[0]
-
-    def energy(self, D):
-        """Shadow energy at the density matrix D; keeps orbitals"""
-        mf = self.mf
-        self.h, self.S = mf.get_hcore(), mf.get_ovlp()
-        self.F, E = self.fock(D)
-        mf.mo_energy, mf.mo_coeff = mf.eig(self.F, self.S)
-        mf.mo_occ = mf.get_occ(mf.mo_energy, mf.mo_coeff)
-        mf.converged, self.D, self.Do = True, np.asarray(D), np.asarray(mf.make_rdm1())
-        self.res = abs(self.Do - D).max()
-        return E + np.vdot(self.F, self.Do - D) + mf.energy_nuc()
-
-    def lowdin(self):
-        sh = self.carry._sh
-        return sh @ self.D @ sh, sh @ (self.Do - self.D) @ sh
-
-    def project(self, D):
-        """Nearest density of doubly occupied orbitals; the orbitals make exchange as cheap as in a normal SCF"""
-        n, sh, sih = self.mf.mol.nelectron // 2, self.carry._sh, self.carry._sih
-        P = sh @ D @ sh
-        C = sih @ np.linalg.eigh(P + P.T)[1][:, -n:]
-        return lib.tag_array(2 * C @ C.T, mo_coeff=C, mo_occ=np.full(n, 2.))
-
-    def improved(self):
-        sih = self.carry._sih
-        return self.project(sih @ self.kernel(*self.lowdin()) @ sih)
+class Shadow(ShadowScanner):
+    """Library version (pyscf/scf/shadow.py) + optional second Fock build for exact derivatives of the shadow energy; closed shell"""
+    def __init__(self, mf, full=False, mix=0.4, nmax=2, rtol=np.inf):
+        super().__init__(mf, rtol, mix, nmax)
+        self.full = full
 
     def gradient(self):
         g = self.mf.nuc_grad_method()
@@ -91,33 +36,6 @@ class Shadow:
             for a, (_, _, p, q) in enumerate(self.mf.mol.aoslice_by_atom()):
                 de[a] += 2 * np.einsum('xij,ij->x', ds[:, p:q], A[p:q])
         return de
-
-    def __call__(self, mol):
-        """Energy, gradient at the next geometry"""
-        mf = self.mf
-        if self.carry.hist:
-            mf.reset(mol)
-            D = self.carry.guess(mf.get_ovlp())
-            self.weight = max(self.weight, abs(self.carry.weights).sum())
-            e = self.energy(self.project(D))
-            while self.res > self.rtol:
-                e = self.energy(self.improved())
-        else:  # first geometry: converged SCF, its history gives the kernel
-            self.carry.guess(mf.get_ovlp())
-            diis, D = scf.diis.CDIIS(), np.asarray(mf.get_init_guess())
-            for i in range(40):
-                e = self.energy(D)
-                if self.res < .3:
-                    self.kernel.add(*self.lowdin())
-                if self.res < 1e-4:
-                    break
-                c = mf.eig(diis.update(self.S, self.D, np.asarray(self.F)), self.S)[1]
-                D = mf.make_rdm1(c, mf.mo_occ)
-            else:
-                raise RuntimeError(f'first SCF not converged, residual {self.res:.1e}')
-            self.kernel.freeze()
-        self.carry.push(self.improved())
-        return e, self.gradient()
 
 
 def fd():
@@ -156,7 +74,7 @@ def cool(hot=76, ok=66):
             time.sleep(3)
 
 
-def relax(method, path, xc='PBE', basis='def2-svp', fmax=.01, mix=.6, nmax=2, rtol='inf', k=2, carry=0, grid=3, out=None):
+def relax(method, path, xc='PBE', basis='def2-svp', fmax=.01, mix=.4, nmax=2, rtol='inf', k=2, carry=0, grid=3, out=None):
     from ase.calculators.calculator import Calculator, all_changes
     from ase.io import read
     from ase.optimize import BFGS, FIRE
@@ -201,8 +119,7 @@ def relax(method, path, xc='PBE', basis='def2-svp', fmax=.01, mix=.6, nmax=2, rt
     g = mf2.nuc_grad_method().kernel()
     n = run.n_fock if isinstance(run, Shadow) else sum(x[1] for x in log)
     r = [x[0] for x in log]
-    w = f', largest sum |weights| {run.weight:.1f}' if isinstance(run, Shadow) else ''
-    print(f'{xc} {method} mix {mix} nmax {nmax} rtol {rtol}: finished {bool(ok)}, {len(log)} geometries, {n} Fock builds, {t:.1f} s, {t/len(log)*1e3:.0f} ms per geometry | converged SCF there: E {e:.7f}, max |F| {np.linalg.norm(g, axis=1).max()*HA/BOHR:.4f} eV/A | residual max {max(r):.1e}, last {r[-1]:.1e}{w}', flush=True)
+    print(f'{xc} {method} mix {mix} nmax {nmax} rtol {rtol}: finished {bool(ok)}, {len(log)} geometries, {n} Fock builds, {t:.1f} s, {t/len(log)*1e3:.0f} ms per geometry | converged SCF there: E {e:.7f}, max |F| {np.linalg.norm(g, axis=1).max()*HA/BOHR:.4f} eV/A | residual max {max(r):.1e}, last {r[-1]:.1e}', flush=True)
     return at
 
 

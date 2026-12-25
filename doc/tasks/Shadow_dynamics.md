@@ -8,7 +8,7 @@ timestamp: 2026-12-24
 
 # Shadow dynamics: one SCF step per geometry
 
-Status: **works for relaxation as a prototype** (`expamples_prokop/shadow_relax.py`, closed shell; PTCDA wB97X: 2x faster, same minimum, `MD_step_plan.md`): one SCF step per geometry, 2.6-3.3x fewer Fock builds than BFGS with converged SCF. MD not tested. Not in the library.
+Status: **in the library for relaxation**, `pyscf/scf/shadow.py:ShadowScanner(mf)` (RKS/RHF and UKS/UHF, CPU and GPU, tests `tests/test_shadow.py`): `e, de = scan(mol)` with about one SCF cycle per geometry, `scan(mol, max_residual=1e-4)` for final energies. 2.6-3.3x fewer Fock builds than BFGS with converged SCF; PTCDA wB97X 2x faster, same minimum (`MD_step_plan.md`). MD not tested. The prototype `expamples_prokop/shadow_relax.py` uses the library class and adds the second Fock build and the finite difference test.
 
 ## Idea
 
@@ -116,6 +116,6 @@ With P = S^1/2 D S^1/2 (Loewdin) held fixed and D_in = S^-1/2 P S^-1/2:
 2. NVE of H2O and benzene against converged MD. Accept: drift not above 3x that of the reference, residual flat. ~1 ps is needed; ask the user before that run.
 3. Go / no-go: measure the split above for a molecule of 3-7 rings (ask first). Continue only if the bound is above 1.5x.
 4. GPU path in the scanner: `mf.nuc_grad_method().as_scanner()`, opt-in.
-5. Relaxation: done as a prototype. To do: open shells, larger molecules (ask first), move into the library as an ASE calculator or scanner.
+5. Relaxation: done, in the library, also open shells.
 
 Not usable for: single energies, small gaps, fractional occupations, degenerate radicals.

@@ -72,6 +72,13 @@ Integral kernels, 187 ms for one K on the medium grid, split with crippled kerne
 - Dropping small primitives per tile: only 10 % of them. Not done.
 - Not done: the tight primitives of a contracted s shell replaced by 2 points of a Gauss quadrature in 1/p for distant tiles; estimated 20-25 % of the integrals, about 50 ms per step.
 
+## Coulomb (2026-12-25, night)
+
+FP64 was 234 of the 286 ms GPU time of J and its force per one-cycle step (GTX 1650: FP64 at 1/32 of the FP32 speed). Now compensated FP32 sums, FP64 only for contributions above 1e-2 (before 1e-4), and above 3e-4 for the density fit (`j_engine.py`: `FP64_CUT`, `DirectJ.FP64_FIT`).
+- PTCDA step, old and new alternating in one process: 1221 -> 1119 ms, forces 490 -> 419 ms.
+- The fit needs the lower threshold: the inverse metric (eigenvalues 4e-11..1e3 for H2S def2-TZVP + f) amplifies rounding errors; with 1e-2 errors of J up to 9e-6, with 3e-4 1e-7. The J step itself is not sensitive.
+- Next: XC (~0.22 s GPU per step), then the pair maps and grids on the host (~40 ms each).
+
 ## Steps, by priority
 
 Gains are estimates from the table. With one cycle per geometry the gains of 1, 3 and 4 shrink to a fraction, so the order is checked with the profiler after every step.

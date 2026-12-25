@@ -5,7 +5,7 @@ Hermite Gaussians  h_tuv d^t/dPx d^u/dPy d^v/dPz exp(-p |r-P|^2).  One generated
     V_tuv(P) = sum_src 2 pi^(5/2) / (p q sqrt(p+q)) sum_abc (-1)^(a+b+c) h_abc R_(t+a,u+b,v+c)(alpha, P-Q),   t+u+v <= Lt
 so no integrals are stored and the cost depends on total L only.  E = c.rho - c.(P|Q).c/2 at fixed D and c gives
     dE/dA from V of the auxiliary density at the AO pairs, dE/dC from V of (AO pairs - auxiliary) at the auxiliary centers.
-Precision: contributions with Schwarz bound > FP64_CUT are done in FP64, the rest in FP32; sums are always FP64.
+Precision: contributions with Schwarz bound > FP64_CUT are done in FP64, the rest in FP32 with compensated (Kahan) sums: on consumer cards even one FP64 addition costs as much as ~32 FP32 operations.
 """
 import ctypes
 import threading
@@ -20,7 +20,7 @@ from pyscf.gto.mole import cart2sph
 from .box_gemm import SP_CART_FACTOR, _lib, _p, split_coords4
 
 CUTOFF = 1e-10     # skip target/source primitives if sqrt((t|t)) sqrt((s|s)) is below
-FP64_CUT = 1e-4    # and use FP64 above this
+FP64_CUT = 1e-2    # and use FP64 above this (forces; error ~1e-7 Ha/Bohr). FP64 is 80 % of the time with 1e-4
 DIRECT_J_MIN = 5e7  # nao^2 naux from which use_direct_j() says yes
 MAX_L = 14         # Lt + Ls; the generated code grows as ~L^4
 T_MAX, T_STEP = 46.0, 1.0 / 16
@@ -69,12 +69,13 @@ def gen_kernel(Lt, Ls):
     sl, _ = hermite_index(Ls)
     nk = 6
     c = ['#pragma OPENCL EXTENSION cl_khr_fp64 : enable',
+         '#if FP32', '#define ADD(V, C, x) { const float y_ = (x) - C, t_ = V + y_; C = (t_ - V) - y_; V = t_; }', '#else', '#define ADD(V, C, x) V += x;', '#endif',
          '__kernel void jpot(__global const float4 *t_pos, __global const REAL *t_exp, __global const float *t_q, int nt,',
          '    __global const float4 *s_pos, __global const REAL *s_exp, __global const float *s_q, __global const REAL *s_h, int ns,',
          '    __global const REAL *boys, float cut_hi, float cut_lo, double sign, __global double *out)', '{',
          '  const int it = get_global_id(0), ic = get_global_id(1), nc = get_global_size(1);',
          '  if (it >= nt) return;',
-         f'  double {", ".join(f"V{i}=0" for i in range(len(tl)))};',
+         f'  REAL {", ".join(f"V{i}=0, C{i}=0" for i in range(len(tl)))};  // sums, C: compensation of V in FP32',
          '  const float4 phi = t_pos[2*it], plo = t_pos[2*it+1]; const REAL p = t_exp[it]; const float tq = t_q[it];',
          '  // sources are sorted by descending bound: this pass covers cut_lo < tq*s_q <= cut_hi, chunk ic takes every nc-th one',
          '  int a = 0, b = ns;',
@@ -113,10 +114,10 @@ def gen_kernel(Lt, Ls):
     for j, s in enumerate(sl):
         c.append(f'    const REAL h{j} = {"-" if sum(s) % 2 else ""}hs[{j}];')
     for i, t in enumerate(tl):
-        c.append(f'    V{i} += ' + ' + '.join(f'h{j}*r0_{t[0]+s[0]}_{t[1]+s[1]}_{t[2]+s[2]}' for j, s in enumerate(sl)) + ';')
+        c.append(f'    ADD(V{i}, C{i}, ' + ' + '.join(f'h{j}*r0_{t[0]+s[0]}_{t[1]+s[1]}_{t[2]+s[2]}' for j, s in enumerate(sl)) + ')')
     c.append('  }')
     c.append(f'  __global double *o = out + ((size_t)ic * nt + it) * {len(tl)};')
-    c += [f'  o[{i}] += sign * V{i};' for i in range(len(tl))]
+    c += [f'  o[{i}] += sign * ((double)V{i} - C{i});' for i in range(len(tl))]
     c.append('}')
     return '\n'.join(c)
 
@@ -316,7 +317,7 @@ def _program(ctx, Lt, Ls, real):
     import pyopencl as cl
     key = (id(ctx), Lt, Ls, real)
     if key not in _prg_cache:
-        _prg_cache[key] = cl.Program(ctx, gen_kernel(Lt, Ls)).build(options=f'-DREAL={"float" if real == np.float32 else "double"}')
+        _prg_cache[key] = cl.Program(ctx, gen_kernel(Lt, Ls)).build(options='-DREAL=float -DFP32=1' if real == np.float32 else '-DREAL=double -DFP32=0')
     kb = (id(ctx), Lt + Ls, real)
     if kb not in _boys_cache:
         _boys_cache[kb] = cl.Buffer(ctx, cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(boys_table(Lt + Ls + 5), dtype=real))
@@ -409,7 +410,8 @@ class DirectJ:
         h = S vec(X D X^T),   rho_P = (P|h),   c = (P|Q)^-1 rho,   J = X^T unvec(S^T V[c]) X (symmetrized)
     J is linear in D, so only the change of D since the last call is computed; it is small and mostly FP32.
     '''
-    CUTOFF, FP64_CUT = 1e-10, 1e-4  # bounds include max|D| resp. max|c|, see potential()
+    CUTOFF, FP64_CUT = 1e-10, 1e-2  # bounds include max|D| resp. max|c|, see potential()
+    FP64_FIT = 3e-4  # for rho_P: the inverse metric amplifies its rounding errors (H2S, def2-TZVP + f, eigenvalues 4e-11..1e3: error of J 1e-7, with 1e-2 9e-6); J itself is not sensitive
     MAX_INCREMENTS = 20
 
     def __init__(self, mol, auxmol, metric, kind):
@@ -480,23 +482,23 @@ class DirectJ:
             out.append((_Dist(l, R[atom[s]], p, np.zeros((s.size, nh)), schwarz(l, p, (abs(S) @ ax).reshape(-1, nh), upper=True)), S))
         return out, X
 
-    def _apply(self, targets, sources, x):
+    def _apply(self, targets, sources, x, fp64_cut):
         '''sum over orders of S_target^T V[S_source x].'''
         src = []
         for d, S in sources:
             h = (S @ x).reshape(-1, nherm(d.L))
             if h.any():
                 src.append((1, d.with_h(h)))
-        jobs = [(S, launch_potential(d, src, self.CUTOFF, self.FP64_CUT, deriv=0)) for d, S in targets] if src else []
+        jobs = [(S, launch_potential(d, src, self.CUTOFF, fp64_cut, deriv=0)) for d, S in targets] if src else []
         return sum(S.T @ res().ravel() for S, res in jobs)
 
     def _fit(self, dm):
-        rho = self.Xaux.T @ (self._apply(self.aux, self.pairs, (self.X @ (self.X @ dm).T).ravel()) + np.zeros(self.Xaux.shape[0]))
+        rho = self.Xaux.T @ (self._apply(self.aux, self.pairs, (self.X @ (self.X @ dm).T).ravel(), min(self.FP64_FIT, self.FP64_CUT)) + np.zeros(self.Xaux.shape[0]))
         return solve_metric(self.metric, self.kind, rho)
 
     def _j(self, c):
         N = self.X.shape[0]
-        M = (self._apply(self.pairs, self.aux, self.Xaux @ c) + np.zeros(N * N)).reshape(N, N)
+        M = (self._apply(self.pairs, self.aux, self.Xaux @ c, self.FP64_CUT) + np.zeros(N * N)).reshape(N, N)
         J = self.X.T @ (self.X.T @ M).T
         return (J + J.T) * .5
 

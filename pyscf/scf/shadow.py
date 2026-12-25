@@ -8,7 +8,9 @@
 D_in is carried from geometry to geometry as S^1/2 D S^1/2, improved with an approximate inverse Jacobian from the SCF of the first geometry.
 The error of the energy is of second order in the residual D_out - D_in and vanishes when the atoms come to rest. While the residual is larger than
 max_residual (large steps) more cycles are done. A full SCF is done for the first geometry, for another molecule and if the cycles do not converge.
-Needs a gap and integer occupations. Not for MD: without a second Fock build the forces are not exactly the derivative of E, energy drift is not tested.
+Needs a gap and integer occupations. Not for MD: carrying the density this way is not time-reversible, the total energy drifts (benzene -46 meV/atom/ps). For MD:
+
+    scan = ShadowMD(mf)                         # e.g. md.NVE(scan, dt=20, steps=1000); constant time step
 Background: doc/tasks/Shadow_dynamics.md
 '''
 import numpy as np
@@ -114,6 +116,11 @@ class ShadowScanner:
         self.kernel = kernel
         return e
 
+    @staticmethod
+    def _key(mol):
+        '''Same for all geometries of a molecule.'''
+        return mol.nelec, mol.elements, mol._bas.tobytes(), mol._env[mol._bas[:, gto.PTR_EXP].min():].tobytes()
+
     def gradient(self):
         g = self.mf.nuc_grad_method()
         g.verbose = 0
@@ -122,9 +129,8 @@ class ShadowScanner:
     def __call__(self, mol_or_geom, max_residual=None):
         mf, tol = self.mf, max_residual or self.max_residual
         mol = mol_or_geom if isinstance(mol_or_geom, gto.MoleBase) else mf.mol.set_geom_(mol_or_geom, inplace=False)
-        key = mol.nelec, mol.elements, mol._bas.tobytes(), mol._env[mol._bas[:, gto.PTR_EXP].min():].tobytes()
-        first = key != self.key
-        if first:
+        key = self._key(mol)
+        if key != self.key:
             self.carry, self.key = DMExtrapolator(self.nmax), key
         mf.reset(mol)
         D, n0, scf0 = self.carry.guess(mf.get_ovlp()), self.n_fock, self.n_scf
@@ -142,4 +148,47 @@ class ShadowScanner:
         self.carry.push_lowdin(self.kernel(*self.lowdin()))
         mf.cycles = self.n_fock - n0
         logger.info(mf, 'ShadowScanner: E= %.10g  residual %.1e  %d Fock builds%s', e, self.res, mf.cycles, ', full SCF' if self.n_scf > scf0 else '')
+        return e, self.gradient()
+
+
+class ShadowMD(ShadowScanner, lib.GradScanner):
+    '''One SCF cycle per step of MD with a constant time step (extended Lagrangian, XL-BOMD; Niklasson et al., J. Chem. Phys. 130, 214109 (2009)).
+
+      P(t+dt) = 2 P(t) - P(t-dt) + KAPPA mix (P_out - P)(t) + ALPHA sum_k C[k] P(t - k dt),   P = S^1/2 D S^1/2
+    Time-reversible except for the weak damping ALPHA, therefore no energy drift from the unconverged density. The first len(C) geometries are converged.
+    P itself stays unprojected; the kernel of ShadowScanner is not used, it is unstable here. Raises RuntimeError if the residual exceeds max_residual
+    (time step too long, gap closing): the trajectory is then not reliable.
+    Set scan.P = [] to start another trajectory of the same molecule.
+    '''
+    KAPPA, ALPHA, C = 1.82, .018, (-6, 14, -8, -3, 4, -1)
+
+    def __init__(self, mf, max_residual=.3, mix=.4):
+        super().__init__(mf, max_residual, mix)
+        self.P, self.dP = [], None
+
+    @property
+    def base(self):  # interface of lib.GradScanner, for pyscf.md
+        return self.mf
+
+    def __call__(self, mol_or_geom):
+        mf = self.mf
+        mol = mol_or_geom if isinstance(mol_or_geom, gto.MoleBase) else mf.mol.set_geom_(mol_or_geom, inplace=False)
+        if self._key(mol) != self.key:
+            self.P = []
+        if len(self.P) < len(self.C):
+            e, g = super().__call__(mol, 1e-4)
+            P, self.dP = self.lowdin()
+            self.P.append(P + self.dP)
+            return e, g
+        P = 2 * self.P[-1] - self.P[-2] + self.KAPPA * self.mix * self.dP + self.ALPHA * sum(c * p for c, p in zip(self.C, self.P[::-1]))
+        self.P = self.P[1:] + [P]
+        mf.reset(mol)
+        self.carry.guess(mf.get_ovlp())  # S^1/2, S^-1/2
+        e = self.energy(self.project(dot(self.carry._sih, P, self.carry._sih)))
+        if not self.res <= self.max_residual:
+            mf.converged = False
+            raise RuntimeError(f'ShadowMD: residual {self.res:.1e} > {self.max_residual}: use a shorter time step or converged SCF')
+        self.dP = sum(self.lowdin()) - P
+        mf.cycles = 1
+        logger.info(mf, 'ShadowMD: E= %.10g  residual %.1e', e, self.res)
         return e, self.gradient()

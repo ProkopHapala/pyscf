@@ -2,8 +2,8 @@
 import os
 import numpy as np
 import pytest
-from pyscf import dft, gto, scf
-from pyscf.scf.shadow import ShadowScanner
+from pyscf import dft, gto, md, scf
+from pyscf.scf.shadow import ShadowMD, ShadowScanner
 
 BENZENE = os.path.join(os.path.dirname(__file__), '..', 'data', 'xyz', 'benzene.xyz')
 H2O = 'O 0 0 0; H 0 .757 .587; H 0 -.757 .587'
@@ -86,3 +86,34 @@ def test_relaxation(charge):
 def test_refuses():
     with pytest.raises(NotImplementedError):
         ShadowScanner(scf.ROHF(gto.M(atom=H2O, charge=1, spin=1, verbose=0)))
+
+
+@pytest.mark.parametrize('charge,method,gpu,steps', ((0, 'HF', None, 150), (1, 'HF', None, 150), (0, 'PBE0', 2, 100)))
+def test_md_energy_conservation(charge, method, gpu, steps):
+    '''NVE with one SCF cycle per step: no drift, energies near a converged SCF, one Fock build per step.'''
+    if gpu:
+        pytest.importorskip('pyopencl')
+    mol = gto.M(atom=H2O, basis='def2-svp', charge=charge, spin=charge, verbose=0)
+    scan, E, res, builds = ShadowMD(_mf(mol, method, gpu)), [], [], []
+    if gpu:
+        scan.mf.grids.level = 3
+        scan.mf.reset(mol)
+    v = np.random.default_rng(1).normal(size=(3, 3)) * np.sqrt(300 * 3.1668e-6 / (mol.atom_mass_list(isotope_avg=True)[:, None] * 1822.9))
+    it = md.NVE(scan, dt=20, steps=steps, veloc=v, verbose=0, stdout=open(os.devnull, 'w'))
+    it.callback = lambda env: (E.append(env['self'].epot + env['self'].ekin), res.append(scan.res), builds.append(scan.n_fock))
+    it.kernel()
+    assert (np.diff(builds[8:]) == 1).all()  # the first 6 geometries are converged
+    e = scan(scan.mol)[0]
+    E, k = np.array(E[8:]), steps // 4
+    assert max(res) < .1
+    assert abs(E[-k:].mean() - E[:k].mean()) < 1e-4 and E.std() < 2e-4
+    assert abs(e - _mf(scan.mol, method, None).kernel()) < 5e-3
+
+
+def test_md_refuses_jump():
+    mol = gto.M(atom=H2O, basis='def2-svp', verbose=0)
+    scan, path = ShadowMD(_mf(mol)), _path(mol, .01, 8)
+    for m in path[:7]:
+        scan(m)
+    with pytest.raises(RuntimeError, match='ShadowMD'):
+        scan(mol.set_geom_(mol.atom_coords() * 1.6, unit='Bohr', inplace=False))

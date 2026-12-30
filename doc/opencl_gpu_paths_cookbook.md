@@ -337,3 +337,27 @@ See **Path naming glossary** in `doc/reports/rho_vmat_vxc_GPU_optimization.repor
 | `gpu_precomp_radial` | `production_radial` |
 | `gpu_precomp_tiled` | `legacy_tiled_rowmajor` |
 | `gpu_full` (profile script) | `fast_full_gpu` |
+
+---
+
+## 10. 2-Level Uniform-Grid GPW + GTH Pseudopotential (`'gpw'`)
+
+Replaces Becke grids and Density-Fitting Coulomb (`J`) with a 2-level uniform rectangular grid (coarse smooth shells $\alpha \le 1.3\text{ Bohr}^{-2}$ + fine tight-shell residual at $h_f = h_c / 2$, warm-started DST-I Poisson with `remove_moment=9`, FD6 GGA XC on GPU for PBE/PBE0, B3LYP, and $\omega$B97 family, plus `cosx.py` exact exchange for hybrids).
+
+```python
+from pyscf import gto, dft
+from pyscf.OpenCL.gpu_profiles import apply_gpu_profile
+from pyscf.scf.shadow import ShadowScanner, ShadowMD
+
+mol = gto.M(atom='data/xyz/PTCDA.xyz', basis='gth-dzvp-molopt-sr', pseudo='gth-pbe')
+mf = dft.RKS(mol, xc='PBE')            # or 'B3LYP', 'WB97X', 'WB97X-V', 'PBE0'
+apply_gpu_profile(mf, 'gpw', h=0.18, vacuum=3.5, cosx_carry=0.05)
+e = mf.kernel()
+F = mf.nuc_grad_method().kernel()
+scan = ShadowMD(mf)                    # or ShadowScanner(mf) / mf.nuc_grad_method().as_scanner()
+```
+
+- **Modules:** `pyscf/OpenCL/gpw.py`, `gpw_grid.py` (`gpw_grid.cl`, `sine_transform.cl`), `gpw_proj.py` (`gpw_proj.cl`), `gpw_ref.py` (exact CPU reference), `pyscf/gto/pp_int.py` (analytic GTH PP & gradients).
+- **Recommended basis:** `gth-dzvp-molopt-sr` with `pseudo='gth-pbe'` (well-conditioned on dense aromatics; `gth-dzvp` has `cond(S) ~ 8.6e5` on PTCDA).
+- **Tests:** `tests/test_gth_pp_grad.py`, `tests/test_gpw_grid_gpu.py`, `tests/test_gpw_proj_gpu.py`, `tests/test_gpw_gpu.py`.
+- **Design & benchmarks:** `doc/tasks/Uniform_grid_GPW_GPU.md`, `doc/reports/2026-12-30-GPW-GPU-report.md`.

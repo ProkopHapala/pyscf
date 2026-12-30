@@ -604,8 +604,11 @@ def _build_nlcgrids(mf):
 
 
 def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
-                      df_storage=None, require_df_incore=False, df_build_mode=None, xc_eval=None, k_backend=None, xc_coarse_level=None, keep_scf_kw=False):
+                      df_storage=None, require_df_incore=False, df_build_mode=None, xc_eval=None, k_backend=None, xc_coarse_level=None, keep_scf_kw=False, **gpw_kw):
     '''Configure mf and prepare invariant XC/DF state before SCF.
+
+    With ``name='gpw'``, attaches the 2-level uniform-grid GPW GPU engine for GTH pseudopotentials
+    (``pyscf.OpenCL.gpw.apply_gpw_gpu``); extra kwargs (``h``, ``vacuum``, ``cosx_carry``, ...) are forwarded.
 
     With ``setup=True``, grids, GPU XC state, DF tensors, and GPU DF-J
     buffers are prepared before ``mf.kernel()``. Density-dependent XC/J/K
@@ -621,6 +624,13 @@ def apply_gpu_profile(mf, name=DEFAULT_PROFILE, setup=True, dm=None,
     ``xc_coarse_level``: grid level (e.g. 0) for XC and VV10 in the SCF cycles, corrected once or twice to ``mf.grids``, see ``OpenCL/two_grid.py``.
     ``keep_scf_kw``: leave conv_tol etc. of ``mf`` alone (used when rebuilding after ``mf.reset(mol)``).
     '''
+    if name == 'gpw':
+        from pyscf.OpenCL.gpw import apply_gpw_gpu
+        kw = dict(gpw_kw)
+        if k_backend is not None:
+            kw['k_backend'] = k_backend
+        mf._gpu_profile_name = 'gpw'
+        return apply_gpw_gpu(mf, keep_scf_kw=keep_scf_kw, **kw)
     from pyscf.OpenCL.box_gemm import build_grids_gpu, can_build_grids_gpu
     prof = get_profile(name)
     mf.backend = prof['mf_backend']

@@ -123,6 +123,9 @@ def hcore_generator(mf, mol=None):
     with_x2c = getattr(mf.base, 'with_x2c', None)
     if with_x2c:
         hcore_deriv = with_x2c.hcore_deriv_generator(deriv=1)
+    elif mol._pseudo:
+        from pyscf.gto import pp_int
+        hcore_deriv = pp_int.gth_pp_hcore_deriv(mol)
     else:
         with_ecp = mol.has_ecp()
         if with_ecp:

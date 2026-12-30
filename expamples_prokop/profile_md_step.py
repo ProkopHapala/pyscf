@@ -27,7 +27,11 @@ import pyscf.OpenCL.box_gemm as box
 import pyscf.OpenCL.cosx as cosx
 import pyscf.OpenCL.df_k as df_k
 import pyscf.OpenCL.gpu_profiles as gp
+import pyscf.OpenCL.gpw as gpw_mod
+import pyscf.OpenCL.gpw_grid as gpw_grid
+import pyscf.OpenCL.gpw_proj as gpw_proj
 import pyscf.OpenCL.j_engine as je
+from pyscf.gto import pp_int
 import pyscf.OpenCL.two_grid as two_grid
 import pyscf.OpenCL.vv10 as vv10
 import pyscf.OpenCL.xc_grid as xg
@@ -39,6 +43,7 @@ from pyscf.OpenCL.wb97 import func_id
 ap = argparse.ArgumentParser()
 ap.add_argument('mol'); ap.add_argument('--xc', default='PBE'); ap.add_argument('--basis', default='def2-svp'); ap.add_argument('--grid', type=int, default=2); ap.add_argument('--k', type=int, default=3, help='exchange: 2 density fitting, 3 COSX')
 ap.add_argument('--coarse', type=int); ap.add_argument('--steps', type=int, default=3); ap.add_argument('--warm', type=int, default=4); ap.add_argument('--dt', type=float, default=.5); ap.add_argument('--py', action='store_true'); ap.add_argument('--shadow', action='store_true', help='one SCF cycle per geometry, scf/shadow.py'); ap.add_argument('--carry', type=float, default=0, help='with_df.cosx_carry'); ap.add_argument('--scale', type=float, default=1, help='factor of the displacements')
+ap.add_argument('--gpw', action='store_true', help='2-level uniform-grid GPW with GTH pseudopotential'); ap.add_argument('--pseudo', default='gth-pbe'); ap.add_argument('--h', type=float, default=0.18, help='GPW coarse grid spacing [Ang]'); ap.add_argument('--vac', type=float, default=3.5, help='GPW vacuum [Ang]')
 a = ap.parse_args()
 wall, ncalls, events, stack, on = defaultdict(float), defaultdict(int), [], [], [False]
 
@@ -93,16 +98,26 @@ for owner, name, label in [
         (dft.rks.RKS, 'get_veff', 'SCF: veff other'), (dft.rks.RKS, 'get_j', 'SCF: J'), (cosx.CosxPlan, 'get_k', 'SCF: K'), (df_k, 'get_k_rsh', 'SCF: K'), (P, 'nr_rks_hermite_onthefly', 'SCF: XC density, matrix'), (two_grid.TwoGridXC, '_get', 'SCF: two-grid XC other'),
         (P, '_xc_after_rho', 'XC functional'), (vv10, 'exc_vxc', 'VV10'),
         (shadow.ShadowScanner, 'energy', 'SCF: loop, energy, gradient'), (shadow.ShadowScanner, 'improved', 'SCF: next density'), (shadow.ShadowScanner, 'project', 'SCF: density to orbitals'),
-        (cosx.CosxPlan, 'force', 'force: K'), (grhf, 'grad_elec', 'force: other'), (dfg, 'get_j_force', 'force: J + nuclei'), (je, 'ao_pair_dists', 'force: J pair densities'), (je, 'aux_dists', 'force: J pair densities'), (P, 'nr_rks_xc_force', 'force: XC'), (dfg, 'get_k_force', 'force: K'), (hf.SCF, 'reset', 'other')]:
+        (cosx.CosxPlan, 'force', 'force: K'), (grhf, 'grad_elec', 'force: other'), (dfg, 'get_j_force', 'force: J + nuclei'), (je, 'ao_pair_dists', 'force: J pair densities'), (je, 'aux_dists', 'force: J pair densities'), (P, 'nr_rks_xc_force', 'force: XC'), (dfg, 'get_k_force', 'force: K'), (hf.SCF, 'reset', 'other'),
+        (gpw_mod.GPWPlan, 'set_geometry', 'setup: GPW geometry'), (gpw_proj.GPWProjectorGPU, 'set_positions', 'setup: GPW skin/tasks'), (pp_int, 'get_hcore_short', 'setup: GTH hcore_short'), (pp_int, 'get_hcore_vnl', 'setup: GTH T+V_nl'),
+        (gpw_proj.GPWProjectorGPU, 'project_density', 'SCF: GPW density'), (gpw_grid.GPWGridChainGPU, 'solve_from_rho_f', 'SCF: GPW grid chain (Poisson+XC)'), (gpw_proj.GPWProjectorGPU, 'assemble_vmat', 'SCF: GPW Vmat'),
+        (gpw_proj.GPWProjectorGPU, 'compute_pot_force', 'force: GPW grid pot'), (gpw_grid.GPWGridChainGPU, 'force_rho_ion', 'force: GPW rho_ion+vbar'), (pp_int, 'hcore_short_grad', 'force: GTH hcore_short'), (pp_int, 'hcore_vnl_grad', 'force: GTH T+V_nl')]:
     wrap(owner, name, label)
 for f in ('build_species_gto', 'build_box_ao_mask_64', 'build_grids_gpu'):  # names imported by value
     setattr(cosx, f, getattr(box, f))
 
-mol = gto.M(atom=a.mol if os.path.isfile(a.mol) else read_xyz(a.mol), basis=a.basis, verbose=0)
-mf = dft.RKS(mol, xc=a.xc).density_fit()
-mf.grids.level, mf.nlcgrids.level, mf.with_df.cosx_carry = a.grid, 1, a.carry
-gp.apply_gpu_profile(mf, 'production_box_gemm_gto', xc_eval=None if a.xc in ('PBE', 'PBE0') or func_id(a.xc) else 'cpu', k_backend=a.k, xc_coarse_level=a.coarse)
-mf.conv_tol_grad = 1e-5
+if a.gpw:
+    basis = 'gth-dzvp-molopt-sr' if a.basis == 'def2-svp' else a.basis
+    mol = gto.M(atom=a.mol if os.path.isfile(a.mol) else read_xyz(a.mol), basis=basis, pseudo=a.pseudo, verbose=0)
+    mf = dft.RKS(mol, xc=a.xc)
+    gp.apply_gpu_profile(mf, 'gpw', h=a.h, vacuum=a.vac, k_backend=a.k, cosx_carry=a.carry)
+    mf.conv_tol_grad = 1e-5
+else:
+    mol = gto.M(atom=a.mol if os.path.isfile(a.mol) else read_xyz(a.mol), basis=a.basis, verbose=0)
+    mf = dft.RKS(mol, xc=a.xc).density_fit()
+    mf.grids.level, mf.nlcgrids.level, mf.with_df.cosx_carry = a.grid, 1, a.carry
+    gp.apply_gpu_profile(mf, 'production_box_gemm_gto', xc_eval=None if a.xc in ('PBE', 'PBE0') or func_id(a.xc) else 'cpu', k_backend=a.k, xc_coarse_level=a.coarse)
+    mf.conv_tol_grad = 1e-5
 g = shadow.ShadowScanner(mf) if a.shadow else mf.nuc_grad_method().as_scanner()
 base = mf if a.shadow else g.base
 
@@ -139,7 +154,9 @@ for label, what, ev in events:
     nk[what] += 1
 N = a.steps
 W, G, C = 1e3 * sum(wall.values()) / N, sum(gpu.values()) / N, sum(cop.values()) / N
-print(f'== {a.mol} {a.xc}/{a.basis} grid {a.grid} coarse {a.coarse} K {a.k}: {mol.nao} AOs, {base.grids.weights.size} points, {np.mean(cyc):.1f} cycles | normal {np.median(T[0]):.0f} ms per MD step, profiled {np.median(T[1]):.0f} ms = GPU {G:.0f} + copies {C:.0f} + host {W-G-C:.0f} | load {os.getloadavg()[0]:.1f}')
+npts = int(np.prod(base._gpw_plan.grid.Nf)) if a.gpw else base.grids.weights.size
+mode_tag = f'GPW h={a.h} vac={a.vac}' if a.gpw else f'grid {a.grid} coarse {a.coarse}'
+print(f'== {a.mol} {a.xc}/{mol.basis} {mode_tag} K {a.k}: {mol.nao} AOs, {npts} points, {np.mean(cyc):.1f} cycles | normal {np.median(T[0]):.0f} ms per MD step, profiled {np.median(T[1]):.0f} ms = GPU {G:.0f} + copies {C:.0f} + host {W-G-C:.0f} | load {os.getloadavg()[0]:.1f}')
 print(f'{"stage":36s}{"calls":>6s}{"wall":>8s}{"GPU":>8s}{"copy":>7s}{"host":>8s}  [ms per MD step]')
 rows = [(k, ncalls[k] / N, 1e3 * t / N, gpu[k] / N, cop[k] / N) for k, t in wall.items()]
 for k, c, t, u, p in sorted(rows, key=lambda r: -r[2]):
